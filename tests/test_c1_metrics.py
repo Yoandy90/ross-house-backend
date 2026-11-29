@@ -94,11 +94,11 @@ async def test_4_endpoint_rbac_and_totals():
 
 @pytest.mark.asyncio
 async def test_5_sidless_accepted_and_rejected_metrics(monkeypatch):
-    monkeypatch.delenv("REQUIRE_SESSION_SID", raising=False)
+    monkeypatch.setenv("REQUIRE_SESSION_SID", "false")
     await shared._validate_session_claims({"user_id": "u1"})
     d = await DB.auth_metrics_daily.find_one({})
     assert d["sidless_token_accepted"] == 1
-    monkeypatch.setenv("REQUIRE_SESSION_SID", "true")
+    monkeypatch.delenv("REQUIRE_SESSION_SID", raising=False)
     with pytest.raises(HTTPException) as e:
         await shared._validate_session_claims({"user_id": "u1"})
     assert e.value.status_code == 401

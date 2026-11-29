@@ -5,7 +5,7 @@ Real estate market data, property analysis, and investment metrics via RapidAPI.
 All API calls pass through a MongoDB caching layer to minimize RapidAPI costs.
 """
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from typing import Optional
 import httpx
 import os
@@ -17,7 +17,13 @@ from rental.mashvisor_cache import (
 
 logger = logging.getLogger("mashvisor")
 
-router = APIRouter(prefix="/admin/market-data", tags=["Market Data"])
+from rental.shared import auth_admin
+
+# Every admin market-data route needs an admin session: they spend the paid
+# Mashvisor quota and include a cache wipe. The public site uses
+# /public/market/city/... below, which only serves an allow-listed set of cities.
+router = APIRouter(prefix="/admin/market-data", tags=["Market Data"],
+                   dependencies=[Depends(auth_admin)])
 
 MASHVISOR_BASE = "https://mashvisor-api.p.rapidapi.com"
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "")
@@ -296,6 +302,30 @@ def _secure_url(url: str) -> str:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 public_router = APIRouter(prefix="/public/market", tags=["Public Market Data"])
+
+
+def _public_cities() -> set:
+    raw = os.environ.get("PUBLIC_MARKET_CITIES", "TX/Dumas")
+    return {c.strip().lower() for c in raw.split(",") if c.strip()}
+
+
+@public_router.get("/city/{state}/{city}")
+async def public_city_market_data(state: str, city: str):
+    """Public city metrics for the website, limited to allow-listed cities
+    (PUBLIC_MARKET_CITIES, e.g. "TX/Dumas,TX/Amarillo") so anonymous callers
+    cannot spend the Mashvisor quota on arbitrary cities. Cached."""
+    if f"{state}/{city}".lower() not in _public_cities():
+        raise HTTPException(status_code=404, detail="city_not_available")
+    data = await _mashvisor_get(
+        f"/city/investment/{state.upper()}/{city}",
+        cache_category="city_market",
+    )
+    return {
+        "status": "success",
+        "market_data": data.get("content", {}),
+        "city": city,
+        "state": state.upper(),
+    }
 
 
 @public_router.get("/listings/{state}/{city}")

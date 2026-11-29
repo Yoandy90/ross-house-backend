@@ -362,6 +362,10 @@ async def submit_rental_application(request: Request):
 
     if not name or not (email or phone):
         raise HTTPException(status_code=400, detail="Nombre y al menos un contacto (email o teléfono) son requeridos")
+    # Tex. Prop. Code § 92.3515: the applicant must acknowledge the written
+    # tenant selection criteria before applying.
+    from rental.tenant_selection import require_criteria_ack
+    criteria_ack = await require_criteria_ack(data, request)
 
     application = {
         "name": name,
@@ -371,6 +375,7 @@ async def submit_rental_application(request: Request):
         "employment": employment,
         "monthly_income": monthly_income,
         "message": message,
+        "criteria_acknowledgment": criteria_ack,
         "status": "new",
         "source": "website",
         "created_at": datetime.utcnow(),

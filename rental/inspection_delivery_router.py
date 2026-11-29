@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import base64
 import hashlib
 import io
@@ -58,7 +59,7 @@ def _signature_bytes(evidence: Dict[str, Any]) -> bytes:
     except Exception:
         return b""
     expected = str(evidence.get("signature_sha256") or "")
-    if not expected or hashlib.sha256(raw).hexdigest() != expected:
+    if not expected or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected):
         return b""
     return raw
 

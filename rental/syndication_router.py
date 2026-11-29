@@ -16,6 +16,7 @@ Collections used:
  - app_users (role="investor")
 """
 import logging
+import secrets
 import os
 import re
 import hashlib
@@ -31,7 +32,7 @@ from fastapi.responses import StreamingResponse
 
 from rental.shared import (
     get_db, auth_admin, auth_marketplace, serialize,
-    create_marketplace_token, send_rental_push_to_admins,
+    create_session_token, send_rental_push_to_admins,
     TENANT_JWT_SECRET,
 )
 
@@ -1021,10 +1022,20 @@ async def investor_login(request: Request):
     pw = data.get("password") or ""
     if not email or not pw:
         raise HTTPException(status_code=400, detail="Email y password requeridos")
+    # Brute-force protection (same limits as the marketplace login).
+    from rental.security import check_rate_limit_persistent, client_ip_hash
+    await check_rate_limit_persistent("investor-login", client_ip_hash(request),
+                                      max_requests=20, window_seconds=300)
+    await check_rate_limit_persistent("investor-login-acct", email,
+                                      max_requests=10, window_seconds=300)
     db = get_db()
     user = await db.app_users.find_one({"email": email})
-    if not user or user.get("role") not in ("investor", "admin"):
+    # Investors only. Admins must use the admin login (password + 2FA); letting
+    # them in here issued a full admin token without the second factor.
+    if not user or user.get("role") != "investor":
         raise HTTPException(status_code=401, detail="Credenciales inválidas")
+    from rental.feature_flags import assert_role_allowed
+    await assert_role_allowed("investor")
     stored = user.get("password_hash") or ""
     if not _verify_password(pw, stored):
         raise HTTPException(status_code=401, detail="Credenciales inválidas")
@@ -1044,7 +1055,8 @@ async def investor_login(request: Request):
         {"_id": user["_id"]},
         {"$set": {"last_login": datetime.utcnow()}, "$unset": {"_temp_password": ""}},
     )
-    token = create_marketplace_token(str(user["_id"]), email, user.get("role", "investor"))
+    # Server-side session (sid) so the token can be revoked on logout.
+    token = await create_session_token(str(user["_id"]), email, "investor", request)
     return {
         "success": True,
         "token": token,
@@ -1095,7 +1107,7 @@ async def investor_forgot_password(request: Request):
     if not user:
         return {"success": True, "message": "Si el email está registrado, recibirás un código.", "email_masked": _mask_email(email)}
 
-    code = f"{random.randint(0, 999999):06d}"
+    code = f"{secrets.randbelow(1_000_000):06d}"
     expires = datetime.utcnow() + timedelta(minutes=15)
     await db.investor_password_resets.update_one(
         {"email": email},

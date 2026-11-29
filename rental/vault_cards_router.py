@@ -29,7 +29,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Request, HTTPException
 from bson import ObjectId
 
-from .shared import get_db, auth_admin, serialize
+from .shared import get_db, auth_admin, auth_tenant_flex, serialize
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -114,6 +114,26 @@ async def _save_pm_reference(db, stripe_lib, *, pm_id: str, customer_id: str,
     return str(res.inserted_id)
 
 
+async def _vault_caller(request: Request) -> dict:
+    """Who is saving a card. Admins may act for any tenant (tenant_id in the
+    body); a signed-in tenant can only act for themself, whatever the body says.
+    Unauthenticated callers are refused: these endpoints create Stripe customers
+    and attach cards, so leaving them open let anyone attach a card to any
+    tenant's Stripe customer or run card-testing through our account."""
+    try:
+        admin = await auth_admin(request)
+        return {"is_admin": True, "admin": admin}
+    except HTTPException:
+        pass
+    tenant = await auth_tenant_flex(request)
+    return {
+        "is_admin": False,
+        "tenant_id": str(tenant.get("_id") or tenant.get("id") or ""),
+        "email": tenant.get("email") or "",
+        "name": tenant.get("name") or "",
+    }
+
+
 # ════════════════════════════════════════════════════════════════════════════
 # Public config (safe — publishable key only)
 # ════════════════════════════════════════════════════════════════════════════
@@ -134,14 +154,20 @@ async def create_setup_intent(request: Request):
     Body: {tenant_id?, customer_email?, customer_name?}
     Returns: {client_secret, customer_id, publishable_key}
     """
+    caller = await _vault_caller(request)
     data = await request.json()
     db = get_db()
+
+    if caller["is_admin"]:
+        tenant_id = (data.get("tenant_id") or "").strip()
+        email = (data.get("customer_email") or "").strip()
+        name = (data.get("customer_name") or "").strip()
+    else:
+        tenant_id, email, name = caller["tenant_id"], caller["email"], caller["name"]
+        if not tenant_id:
+            raise HTTPException(status_code=403, detail="tenant_profile_required")
+
     stripe_lib = await _stripe()
-
-    tenant_id = (data.get("tenant_id") or "").strip()
-    email = (data.get("customer_email") or "").strip()
-    name = (data.get("customer_name") or "").strip()
-
     customer_id = await _get_or_create_customer(
         stripe_lib, db, email=email, name=name, tenant_id=tenant_id
     )
@@ -166,6 +192,7 @@ async def save_payment_method(request: Request):
 
     Body: {payment_method_id, customer_id, tenant_id?, tenant_name?, customer_email?}
     """
+    caller = await _vault_caller(request)
     data = await request.json()
     pm_id = (data.get("payment_method_id") or "").strip()
     customer_id = (data.get("customer_id") or "").strip()
@@ -173,13 +200,36 @@ async def save_payment_method(request: Request):
         raise HTTPException(status_code=400, detail="payment_method_id y customer_id requeridos")
 
     db = get_db()
+    if caller["is_admin"]:
+        tenant_id = (data.get("tenant_id") or "").strip()
+        tenant_name = (data.get("tenant_name") or "").strip()
+        email = (data.get("customer_email") or "").strip()
+    else:
+        tenant_id, tenant_name, email = caller["tenant_id"], caller["name"], caller["email"]
+        if not tenant_id:
+            raise HTTPException(status_code=403, detail="tenant_profile_required")
+
     stripe_lib = await _stripe()
+    # The card must really belong to the caller's Stripe customer: otherwise a
+    # tenant could register someone else's payment method under their name.
+    pm = stripe_lib.PaymentMethod.retrieve(pm_id)
+    if str(getattr(pm, "customer", "") or "") != customer_id:
+        raise HTTPException(status_code=400, detail="payment_method_customer_mismatch")
+    if not caller["is_admin"]:
+        tenant = None
+        try:
+            tenant = await db.tenants.find_one({"_id": ObjectId(tenant_id)})
+        except Exception:
+            tenant = None
+        if not tenant or tenant.get("stripe_customer_id") != customer_id:
+            raise HTTPException(status_code=403, detail="customer_not_owned")
+
     saved_id = await _save_pm_reference(
         db, stripe_lib, pm_id=pm_id, customer_id=customer_id,
-        tenant_id=(data.get("tenant_id") or "").strip(),
-        tenant_name=(data.get("tenant_name") or "").strip(),
-        email=(data.get("customer_email") or "").strip(),
-        source=data.get("source") or "vault_self_service",
+        tenant_id=tenant_id,
+        tenant_name=tenant_name,
+        email=email,
+        source="vault_admin" if caller["is_admin"] else "vault_self_service",
     )
     return {"success": True, "id": saved_id, "message": "Tarjeta guardada de forma segura (solo token)."}
 
@@ -304,8 +354,19 @@ async def card_save_link_complete(token: str, request: Request):
     rec = await db.card_save_tokens.find_one({"token": token})
     if not rec or rec.get("status") == "used":
         raise HTTPException(status_code=404, detail="Link inválido o ya utilizado")
+    exp = rec.get("expires_at")
+    if exp and exp.tzinfo is None:
+        exp = exp.replace(tzinfo=timezone.utc)
+    if exp and exp < datetime.now(timezone.utc):
+        raise HTTPException(status_code=410, detail="Este link expiró")
+    # Only the customer this link's SetupIntent was created for.
+    if not rec.get("stripe_customer_id") or customer_id != rec["stripe_customer_id"]:
+        raise HTTPException(status_code=400, detail="customer_mismatch")
 
     stripe_lib = await _stripe()
+    pm = stripe_lib.PaymentMethod.retrieve(pm_id)
+    if str(getattr(pm, "customer", "") or "") != customer_id:
+        raise HTTPException(status_code=400, detail="payment_method_customer_mismatch")
     saved_id = await _save_pm_reference(
         db, stripe_lib, pm_id=pm_id, customer_id=customer_id,
         tenant_id=rec.get("tenant_id") or "",

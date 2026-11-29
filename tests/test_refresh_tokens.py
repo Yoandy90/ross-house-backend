@@ -178,9 +178,9 @@ def test_16_flag_off_preserves_behavior(monkeypatch):
     assert refresh_enabled() is True
     # legacy user_sessions: default permitido (producción intacta), Fase B lo apaga
     monkeypatch.delenv("ALLOW_LEGACY_USER_SESSIONS", raising=False)
-    assert legacy_user_sessions_allowed() is True
-    monkeypatch.setenv("ALLOW_LEGACY_USER_SESSIONS", "false")
     assert legacy_user_sessions_allowed() is False
+    monkeypatch.setenv("ALLOW_LEGACY_USER_SESSIONS", "true")
+    assert legacy_user_sessions_allowed() is True
 
 
 # 17. idempotencia/carrera: guard atómico en el endpoint + rotated_hashes con cap

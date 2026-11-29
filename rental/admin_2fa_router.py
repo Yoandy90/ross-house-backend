@@ -341,7 +341,7 @@ async def admin_login_step1(request: Request):
         # Fallback to email if no phone on file.
         channel = "email"
 
-    code = f"{random.randint(0, 999999):06d}"
+    code = f"{secrets.randbelow(1_000_000):06d}"
     code_hash = bcrypt.hashpw(code.encode(), bcrypt.gensalt()).decode()
     challenge_id = secrets.token_urlsafe(CHALLENGE_ID_BYTES)
     now = _now_utc()
@@ -489,7 +489,7 @@ async def admin_login_resend(request: Request):
         raise HTTPException(status_code=429, detail=f"Espera {OTP_RESEND_MIN_SECONDS} segundos antes de reenviar.")
 
     # Generate new code, replace hash.
-    code = f"{random.randint(0, 999999):06d}"
+    code = f"{secrets.randbelow(1_000_000):06d}"
     new_hash = bcrypt.hashpw(code.encode(), bcrypt.gensalt()).decode()
     await db.admin_otp_challenges.update_one(
         {"_id": ch["_id"]},

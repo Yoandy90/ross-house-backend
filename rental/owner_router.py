@@ -8,6 +8,7 @@ from typing import Optional, List
 from bson import ObjectId
 from fastapi import APIRouter, HTTPException, Request
 
+from rental.pii_crypto import decrypt_field, encrypt_field
 from rental.shared import (
     get_db, auth_admin, auth_marketplace, auth_tenant,
     serialize, create_marketplace_token, create_tenant_token,
@@ -124,8 +125,8 @@ async def get_owner_banking(request: Request):
         return {"success": True, "banking": None}
 
     b = serialize(banking)
-    routing = b.get("routing_number", "")
-    account = b.get("account_number", "")
+    routing = decrypt_field(b.get("routing_number", ""))
+    account = decrypt_field(b.get("account_number", ""))
     return {
         "success": True,
         "banking": {
@@ -150,8 +151,9 @@ async def save_owner_banking(request: Request):
         "owner_id": user.get("_id"),
         "bank_name": data.get("bank_name", ""),
         "account_holder": data.get("account_holder", ""),
-        "routing_number": data.get("routing_number", ""),
-        "account_number": data.get("account_number", ""),
+        # Bank numbers are encrypted at rest (VAULT_ENCRYPTION_KEY).
+        "routing_number": encrypt_field(str(data.get("routing_number", "")).strip()),
+        "account_number": encrypt_field(str(data.get("account_number", "")).strip()),
         "account_type": data.get("account_type", "checking"),
         "updated_at": datetime.utcnow(),
     }

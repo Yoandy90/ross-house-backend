@@ -18,9 +18,9 @@ Diseño aprobado (REFRESH_TOKEN_DESIGN.md) + ajustes del checkpoint:
 
 Feature flags (defaults preservan producción actual):
 - REFRESH_TOKENS_ENABLED   (default false → endpoint deshabilitado 404)
-- ALLOW_LEGACY_USER_SESSIONS (default true → fallback user_sessions sigue vivo;
-  Fase B lo apagará)
-- REQUIRE_SESSION_SID      (ya existía; Fase B lo activará)
+- ALLOW_LEGACY_USER_SESSIONS (default false: nadie crea ya user_sessions;
+  "true" lo reabre temporalmente)
+- REQUIRE_SESSION_SID      (default true: tokens sin sid rechazados; "false" lo reabre)
 
 Key material:
 - REFRESH_DERIVE_KEY: recomendado y separado del JWT signing secret.
@@ -55,7 +55,8 @@ def refresh_enabled() -> bool:
 
 def legacy_user_sessions_allowed() -> bool:
     # Default true = comportamiento actual de producción. Fase B: poner false.
-    return os.environ.get("ALLOW_LEGACY_USER_SESSIONS", "true").lower() != "false"
+    # Default off: nothing issues user_sessions tokens any more.
+    return os.environ.get("ALLOW_LEGACY_USER_SESSIONS", "false").lower() == "true"
 
 
 def generate_refresh_token() -> str:

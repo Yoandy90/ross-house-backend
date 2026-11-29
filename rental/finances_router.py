@@ -730,7 +730,15 @@ def _serialize_application(a: dict) -> dict:
         "updated_at": a.get("updated_at", "").isoformat() if a.get("updated_at") else "",
         "reviewed_by": a.get("reviewed_by", ""),
         "screening": _serialize_screening_ref(a.get("screening")),
+        "criteria_acknowledgment": _iso_dates(a.get("criteria_acknowledgment"), drop=("ip_hash",)),
+        "adverse_action": _iso_dates(a.get("adverse_action")),
     }
+
+
+def _iso_dates(d, drop=()):
+    if not isinstance(d, dict):
+        return None
+    return {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in d.items() if k not in drop}
 
 
 def _serialize_screening_ref(s):
@@ -821,6 +829,13 @@ async def update_rental_application(app_id: str, request: Request):
         new_status = (data.get("status") or "").lower().strip()
         if new_status not in APPLICATION_STATUSES:
             raise HTTPException(status_code=400, detail=f"Status inválido. Use: {sorted(APPLICATION_STATUSES)}")
+        if new_status == "rejected":
+            # FCRA: a screened applicant must get the adverse action notice
+            # (POST .../adverse-action) before the application is rejected.
+            from rental.tenant_selection import requires_adverse_action
+            current = await get_db().rental_applications.find_one({"_id": ObjectId(app_id)})
+            if current and requires_adverse_action(current):
+                raise HTTPException(status_code=409, detail="adverse_action_notice_required")
         update_fields["status"] = new_status
         update_fields["reviewed_by"] = user.get("email") or user.get("name") or ""
         update_fields["reviewed_at"] = datetime.utcnow()
