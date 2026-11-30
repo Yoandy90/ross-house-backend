@@ -441,7 +441,7 @@ async def _ai_json(system: str, payload: dict) -> dict:
     if not api_key:
         raise HTTPException(500, "EMERGENT_LLM_KEY not configured")
     from uuid import uuid4
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    from missilya_sdk.compat.emergent import LlmChat, UserMessage
     from rental.ai_brain_router import MODEL_PROVIDER, MODEL_NAME
     chat = LlmChat(api_key=api_key, session_id=f"dealfinder_{uuid4()}",
                    system_message=system).with_model(MODEL_PROVIDER, MODEL_NAME)
@@ -1019,7 +1019,7 @@ async def deal_finder_ai_assistant(request: Request, body: RadarAIPayload):
     if not api_key:
         raise HTTPException(503, "IA no configurada")
     try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage
         import secrets as _secrets
         chat = LlmChat(api_key=api_key, session_id=f"radar-{_secrets.token_hex(6)}",
                        system_message=RADAR_AI_SYSTEM).with_model("anthropic", "claude-sonnet-4-5-20250929")
@@ -2087,7 +2087,7 @@ async def _analyze_counteroffer(doc: dict, counter_price: float) -> dict | None:
     }
     try:
         from uuid import uuid4
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage
         system_prompt = (
             "Eres el asesor de adquisiciones de Ross House Rentals LLC, un inversionista que compra "
             "casas en efectivo (AS-IS) en el Texas Panhandle (Dumas/Moore County) para rentarlas. "

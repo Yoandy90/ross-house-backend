@@ -19,7 +19,10 @@ from fastapi import APIRouter, HTTPException, Request
 from pymongo.errors import DuplicateKeyError
 
 from . import payment_processors_core as core
-from .hosted_rent_charge import resolve_hosted_rent_charge
+from .rent_charge_policy import (
+    preview_period_rent_charge,
+    resolve_period_rent_charge,
+)
 from .webhook_settlement_policy import (
     bofa_webhook_can_settle,
     clover_webhook_can_settle,
@@ -60,6 +63,95 @@ def _hosted_checkout_claim_id(contract_id, year: int, month: int) -> ObjectId:
     return ObjectId(hashlib.sha256(raw).hexdigest()[:24])
 
 
+def _hosted_checkout_batch_claim_id(contract_id, periods: list[str]) -> ObjectId:
+    if len(periods) == 1:
+        year, month = map(int, periods[0].split("-"))
+        return _hosted_checkout_claim_id(contract_id, year, month)
+    raw = f"hosted-rent:{contract_id}:{','.join(periods)}".encode()
+    return ObjectId(hashlib.sha256(raw).hexdigest()[:24])
+
+
+def _requested_periods(data: dict, now: datetime) -> list[str]:
+    raw = data.get("periods")
+    if raw is None:
+        raw = [now.strftime("%Y-%m")]
+    if not isinstance(raw, list) or len(raw) != 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Solo puedes pagar un mes por transacción; al confirmarse se habilitará el siguiente",
+        )
+    periods = []
+    for value in raw:
+        value = str(value or "")
+        try:
+            parsed = datetime.strptime(value, "%Y-%m").replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Período de renta inválido") from exc
+        if parsed < now.replace(day=1, hour=0, minute=0, second=0, microsecond=0):
+            raise HTTPException(status_code=400, detail="No se puede seleccionar un mes anterior")
+        periods.append(parsed.strftime("%Y-%m"))
+    if len(set(periods)) != len(periods):
+        raise HTTPException(status_code=400, detail="No puedes seleccionar el mismo mes dos veces")
+    return periods
+
+
+async def _payable_period_previews(db, contract: dict, now: datetime) -> list[dict]:
+    """Return the next lease months without creating accounting records."""
+    from .rent_payment_cron import _parse_contract_date
+
+    cursor = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end_dt = await _parse_contract_date(contract.get("end_date"))
+    result = []
+    # Scan through already-paid months and stop at the first open obligation.
+    # This creates no arbitrary advance-payment limit: after that month settles,
+    # the next request scans again and exposes the following lease month.
+    for _ in range(600):
+        if end_dt and cursor > end_dt:
+            break
+        try:
+            charge = await preview_period_rent_charge(db, contract, cursor)
+        except ValueError:
+            charge = None
+        if charge:
+            invoice = charge.get("invoice") or {}
+            attempt = invoice.get("charge_attempt") or {}
+            in_flight = attempt.get("status") in {"processing", "unknown"}
+            result.append({
+                "period": cursor.strftime("%Y-%m"),
+                "month": cursor.strftime("%B"),
+                "year": cursor.year,
+                "invoice_id": charge["invoice_id"],
+                "amount": charge["amount"],
+                "late_fee": charge["late_fee"],
+                "total_due": charge["total_due"],
+                "outstanding": charge["outstanding"],
+                "status": charge["status"],
+                "paid": charge["status"] in {"paid", "completed"},
+                "in_flight": in_flight,
+                "payable": not in_flight and charge["outstanding"] > 0,
+            })
+            if charge["status"] not in {"paid", "completed"} and charge["outstanding"] > 0:
+                break
+        if cursor.month == 12:
+            cursor = cursor.replace(year=cursor.year + 1, month=1)
+        else:
+            cursor = cursor.replace(month=cursor.month + 1)
+
+    return result
+
+
+def _require_next_period_prefix(previews: list[dict], periods: list[str]) -> None:
+    """Require exactly the next unpaid lease month."""
+    eligible = [item["period"] for item in previews if item["payable"]]
+    if not eligible or periods != eligible[:len(periods)]:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Solo está habilitada la próxima renta sin pagar"
+            ),
+        )
+
+
 def _existing_checkout_response(payment: dict) -> dict:
     """Return a reusable checkout only when its provider URL is already known."""
     if payment.get("status") == "pending_checkout" and payment.get("checkout_url"):
@@ -80,6 +172,89 @@ def _existing_checkout_response(payment: dict) -> dict:
     )
 
 
+async def _square_cash_app_config() -> dict:
+    """Return Square credentials for Cash App Pay without changing the active processor."""
+    doc = await core._get_doc()
+    square = doc.get("processors", {}).get("square", {})
+    creds = dict(core._active_creds(square))
+    creds["environment"] = square.get("environment", "sandbox")
+    creds["available"] = bool(creds.get("access_token") and creds.get("location_id"))
+    return creds
+
+
+@router.get("/tenant/payment-capabilities")
+async def tenant_payment_capabilities(request: Request):
+    """Expose only safe availability flags; provider credentials never leave the server."""
+    await core.auth_tenant_flex(request)
+    square = await _square_cash_app_config()
+    return {"success": True, "cash_app_pay": bool(square["available"])}
+
+
+@router.get("/tenant/rent-payable-periods")
+async def tenant_rent_payable_periods(request: Request):
+    """Return paid months plus exactly the next open lease month."""
+    tenant = await core.auth_tenant_flex(request)
+    db = core.get_db()
+    contract = await db.rental_contracts.find_one({
+        "tenant_id": tenant["_id"], "status": "active",
+    })
+    if not contract:
+        raise HTTPException(status_code=404, detail="No se encontró contrato activo")
+    now = datetime.now(timezone.utc)
+    result = await _payable_period_previews(db, contract, now)
+    return {"success": True, "periods": result, "max_months_per_payment": 1}
+
+
+async def _create_square_cash_app_checkout(*, amount_cents: int, reference: str,
+                                           redirect_url: str, idempotency_key: str) -> dict:
+    """Create a Square-hosted checkout with the official Cash App Pay option."""
+    cfg = await _square_cash_app_config()
+    if not cfg["available"]:
+        raise HTTPException(status_code=409,
+                            detail="Cash App Pay no está configurado")
+    base = core.SQUARE_BASE.get(cfg["environment"], core.SQUARE_BASE["sandbox"])
+    checkout_options = {
+        "accepted_payment_methods": {
+            "apple_pay": False,
+            "google_pay": False,
+            "cash_app_pay": True,
+            "afterpay_clearpay": False,
+        },
+    }
+    if redirect_url:
+        checkout_options["redirect_url"] = redirect_url
+    body = {
+        "idempotency_key": idempotency_key,
+        "quick_pay": {
+            "name": reference[:255] or "Pago de renta",
+            "price_money": {"amount": amount_cents, "currency": "USD"},
+            "location_id": cfg["location_id"],
+        },
+        "checkout_options": checkout_options,
+        "payment_note": reference[:500],
+    }
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        response = await client.post(
+            f"{base}/online-checkout/payment-links",
+            headers={
+                "Authorization": f"Bearer {cfg['access_token']}",
+                "Square-Version": core.SQUARE_VERSION,
+                "Content-Type": "application/json",
+            },
+            json=body,
+        )
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502,
+                            detail=f"Cash App Pay no disponible (Square HTTP {response.status_code})")
+    link = response.json().get("payment_link", {})
+    url = link.get("url") or link.get("long_url", "")
+    if not url:
+        raise HTTPException(status_code=502,
+                            detail="Square no devolvió el enlace de Cash App Pay")
+    return {"processor": "square", "url": url, "external_id": link.get("id", ""),
+            "order_id": link.get("order_id", "")}
+
+
 @router.post("/tenant/create-checkout-payment")
 async def tenant_create_checkout_payment(request: Request):
     """Create at most one hosted checkout for a contract/month.
@@ -92,9 +267,17 @@ async def tenant_create_checkout_payment(request: Request):
     tenant = await core.auth_tenant_flex(request)
     data = await request.json()
     hosted = bool(data.get("hosted"))
+    requested_method = str(data.get("payment_method") or "").strip().lower()
+    cash_app_pay = requested_method == "cashapp"
 
-    name, _ = await core.get_active_processor()
-    if name == "stripe" and not hosted:
+    if cash_app_pay:
+        square = await _square_cash_app_config()
+        if not square["available"]:
+            raise HTTPException(status_code=409, detail="Cash App Pay no está configurado")
+        name = "square"
+    else:
+        name, _ = await core.get_active_processor()
+    if name == "stripe" and not hosted and data.get("periods") is None:
         return {"success": True, "processor": "stripe"}
 
     db = core.get_db()
@@ -105,67 +288,53 @@ async def tenant_create_checkout_payment(request: Request):
     if not contract:
         raise HTTPException(status_code=404, detail="No se encontró contrato activo")
 
-    now = datetime.utcnow()
-    current_month = now.strftime("%B").lower()
+    now = datetime.now(timezone.utc)
     contract_id = str(contract["_id"])
+    periods = _requested_periods(data, now)
+    previews = await _payable_period_previews(db, contract, now)
+    _require_next_period_prefix(previews, periods)
+    claim_id = _hosted_checkout_batch_claim_id(contract_id, periods)
 
-    # Completed money always blocks a new checkout.
-    existing_paid = await db.rental_payments.find_one({
-        "contract_id": contract_id,
-        "period_month": {"$regex": f"^{current_month[:3]}", "$options": "i"},
-        "period_year": now.year,
-        "status": {"$in": ["completed", "paid", "pending_verification"]},
-    })
-    if existing_paid:
-        raise HTTPException(status_code=400, detail="Ya existe un pago registrado para este mes")
-
-    # Legacy pending checkouts created before deterministic claims must also
-    # block a new provider session. Reuse only if the stored URL is available.
-    legacy_open = await db.rental_payments.find_one({
-        "contract_id": contract_id,
-        "period_month": {"$regex": f"^{current_month[:3]}", "$options": "i"},
-        "period_year": now.year,
-        "status": {"$in": ["pending_checkout", "creating_checkout", "checkout_creation_unknown"]},
-    })
-    claim_id = _hosted_checkout_claim_id(contract_id, now.year, now.month)
-    if legacy_open and legacy_open.get("_id") != claim_id:
-        return _existing_checkout_response(legacy_open)
-
-    # Financial values are resolved from the canonical monthly rent invoice.
-    # The tenant body may choose the payment method, but it cannot choose rent,
-    # late fees or the amount sent to the processor.
+    # Every amount and allocation comes from a canonical server-side invoice.
     try:
-        charge = await resolve_hosted_rent_charge(
-            db, contract, now.replace(tzinfo=timezone.utc)
-        )
+        charges = [
+            await resolve_period_rent_charge(
+                db, contract,
+                datetime.strptime(period, "%Y-%m").replace(tzinfo=timezone.utc),
+            )
+            for period in periods
+        ]
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(
             status_code=409,
-            detail="La renta actual no está disponible para cobro",
+            detail="Uno de los meses seleccionados no está disponible para cobro",
         ) from exc
-
-    amount = charge["amount"]
-    late_fee = charge["late_fee"]
-    total = charge["outstanding"]
+    if any(charge["outstanding"] <= 0 for charge in charges):
+        raise HTTPException(status_code=409,
+                            detail="Uno de los meses ya está pagado o no tiene saldo")
+    amount = round(sum(charge["amount"] for charge in charges), 2)
+    late_fee = round(sum(charge["late_fee"] for charge in charges), 2)
+    total = round(sum(charge["outstanding"] for charge in charges), 2)
 
     claim_doc = {
         "_id": claim_id,
+        "record_type": "checkout_attempt",
         "contract_id": contract_id,
         "property_id": str(contract.get("property_id", "")),
         "tenant_id": str(tenant["_id"]),
         "tenant_name": tenant.get("name", ""),
-        "invoice_id": charge["invoice_id"],
-        "invoice_total_due": charge["total_due"],
-        "invoice_total_paid": charge["total_paid"],
+        "invoice_id": charges[0]["invoice_id"] if len(charges) == 1 else "",
+        "periods": periods,
+        "invoice_allocations": [],
         "amount": amount,
         "late_fee": late_fee,
         "total_paid": total,
-        "payment_method": name,
+        "payment_method": "cash_app_pay" if cash_app_pay else name,
         "checkout_processor": name,
-        "period_month": current_month,
-        "period_month_num": now.month,
-        "period_year": now.year,
-        "period": f"{now.year}-{now.month:02d}",
+        "period_month": datetime.strptime(periods[0], "%Y-%m").strftime("%B").lower(),
+        "period_month_num": int(periods[0][5:7]),
+        "period_year": int(periods[0][:4]),
+        "period": periods[0] if len(periods) == 1 else "",
         "status": "creating_checkout",
         "submitted_by": f"tenant_{name}",
         "submitted_at": now,
@@ -182,15 +351,56 @@ async def tenant_create_checkout_payment(request: Request):
         raise HTTPException(status_code=409, detail="Checkout ya iniciado")
 
     from .rent_charge_claim import claim_rent_charge
-    if not await claim_rent_charge(
-        db, charge["invoice_id"], source=f"{name}_checkout", amount=total,
-        contract_id=contract_id, checkout_id=claim_id
-    ):
-        raise HTTPException(409, "Ya existe un intento de pago o el saldo cambió; requiere revisión")
+    allocations = []
+    for charge in charges:
+        attempt = await claim_rent_charge(
+            db, charge["invoice_id"],
+            source="cash_app_pay_checkout" if cash_app_pay else f"{name}_checkout",
+            amount=charge["outstanding"], contract_id=contract_id,
+            checkout_id=claim_id,
+        )
+        if not attempt:
+            # Provider creation has not started, so claims acquired by this batch
+            # can be safely released before returning the conflict.
+            for acquired in allocations:
+                acquired_id = acquired["invoice_id"]
+                acquired_ids = [acquired_id]
+                if ObjectId.is_valid(acquired_id):
+                    acquired_ids.append(ObjectId(acquired_id))
+                await db.rental_payments.update_one(
+                    {"_id": {"$in": acquired_ids},
+                     "charge_attempt.id": acquired["attempt_id"]},
+                    {"$unset": {"charge_attempt": ""}},
+                )
+            await db.rental_payments.update_one(
+                {"_id": claim_id}, {"$set": {
+                    "status": "checkout_claim_blocked",
+                    "updated_at": datetime.now(timezone.utc),
+                }},
+            )
+            raise HTTPException(
+                409, "Ya existe un intento de pago o el saldo cambió; requiere revisión"
+            )
+        allocations.append({
+            "invoice_id": charge["invoice_id"], "period": charge["period"],
+            "amount": charge["outstanding"], "attempt_id": attempt["id"],
+        })
+    await db.rental_payments.update_one(
+        {"_id": claim_id, "status": "creating_checkout"},
+        {"$set": {"invoice_allocations": allocations}},
+    )
 
-    reference = f"Renta {current_month.title()} {now.year} - {tenant.get('name', '')}"
+    period_label = ", ".join(periods)
+    reference = f"Renta {period_label} - {tenant.get('name', '')}"
     try:
-        if name == "stripe":
+        if cash_app_pay:
+            checkout = await _create_square_cash_app_checkout(
+                amount_cents=int(round(total * 100)),
+                reference=reference,
+                redirect_url="https://www.rosshouserentals.com/pago-exitoso",
+                idempotency_key=f"cash-app-rent:{claim_id}",
+            )
+        elif name == "stripe":
             company = await db.rental_config.find_one({"type": "company"}) or {}
             sk = company.get("stripe_secret_key", "")
             if not sk:
@@ -210,7 +420,8 @@ async def tenant_create_checkout_payment(request: Request):
                 customer_email=tenant.get("email") or None,
                 success_url="https://www.rosshouserentals.com/pago-exitoso",
                 cancel_url="https://www.rosshouserentals.com/tenant/dashboard",
-                metadata={"tenant_id": str(tenant["_id"]), "contract_id": contract_id},
+                metadata={"tenant_id": str(tenant["_id"]), "contract_id": contract_id,
+                          "periods": ",".join(periods)},
                 idempotency_key=f"hosted-rent:{claim_id}",
             )
             checkout = {
@@ -236,32 +447,44 @@ async def tenant_create_checkout_payment(request: Request):
             {"_id": claim_id, "status": "creating_checkout"},
             {"$set": {
                 "status": "pending_checkout",
-                "payment_method": name,
+                "payment_method": "cash_app_pay" if cash_app_pay else name,
                 "checkout_processor": name,
                 "checkout_external_id": checkout.get("external_id", ""),
                 "checkout_order_id": checkout.get("order_id", ""),
                 "checkout_url": checkout_url,
                 "reference_number": checkout.get("external_id", ""),
-                "updated_at": datetime.utcnow(),
+                "updated_at": datetime.now(timezone.utc),
             }},
         )
         return {
             "success": True,
-            "processor": name,
+            "processor": "cash_app_pay" if cash_app_pay else name,
             "url": checkout_url,
             "payment_id": str(claim_id),
             "amount": total,
+            "periods": periods,
             "reused": False,
         }
     except Exception as exc:
         # Never delete/release the claim after provider creation begins. A local
         # timeout/exception cannot prove that the remote checkout was not created.
+        for allocation in allocations:
+            invoice_id = allocation["invoice_id"]
+            invoice_ids = [invoice_id]
+            if ObjectId.is_valid(invoice_id):
+                invoice_ids.append(ObjectId(invoice_id))
+            await db.rental_payments.update_one(
+                {"_id": {"$in": invoice_ids},
+                 "charge_attempt.id": allocation["attempt_id"]},
+                {"$set": {"charge_attempt.status": "unknown",
+                          "charge_attempt.updated_at": datetime.now(timezone.utc)}},
+            )
         await db.rental_payments.update_one(
             {"_id": claim_id, "status": "creating_checkout"},
             {"$set": {
                 "status": "checkout_creation_unknown",
                 "checkout_creation_error": str(exc)[:500],
-                "updated_at": datetime.utcnow(),
+                "updated_at": datetime.now(timezone.utc),
             }},
         )
         raise

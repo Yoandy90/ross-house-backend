@@ -696,17 +696,18 @@ async def admin_delete_app_user(user_id: str, request: Request):
             ),
         )
 
-    # If force and linked tenant exists, check for active contracts before nuking
+    # A formal tenant with ANY contract history is financial/legal evidence and
+    # must not be hard-deleted through an app-user cleanup, even with force.
     if linked_tenant and force:
         tid = str(linked_tenant["_id"])
-        active_contract = await db.rental_contracts.find_one({
-            "tenant_id": tid,
-            "status": "active",
-        })
-        if active_contract:
+        historical_contract = await db.rental_contracts.find_one({"tenant_id": tid})
+        if historical_contract:
             raise HTTPException(
-                status_code=400,
-                detail="No se puede eliminar: el inquilino vinculado tiene un contrato activo.",
+                status_code=409,
+                detail=(
+                    "No se puede eliminar el inquilino vinculado porque tiene historial contractual. "
+                    "Conserva el registro y desactiva el acceso de la app por separado."
+                ),
             )
         try:
             await db.tenants.delete_one({"_id": linked_tenant["_id"]})
@@ -1026,21 +1027,36 @@ async def use_app_photo_as_official(tenant_id: str, request: Request):
 
 @router.delete('/admin/tenants/{tenant_id}')
 async def delete_tenant(tenant_id: str, request: Request):
-    """Delete a tenant"""
+    """Hard-delete only a tenant with no contractual history."""
     user = await auth_admin(request)
-    tenant = await get_db().tenants.find_one({"_id": ObjectId(tenant_id)})
+    db = get_db()
+    tenant = await db.tenants.find_one({"_id": ObjectId(tenant_id)})
     if not tenant:
         raise HTTPException(status_code=404, detail="Inquilino no encontrado")
 
-    active_contract = await get_db().rental_contracts.find_one({"tenant_id": tenant_id, "status": "active"})
-    if active_contract:
-        from urllib.parse import parse_qs
-        params = parse_qs(str(request.url.query))
-        force = params.get('force', ['false'])[0].lower() == 'true'
-        if not force:
-            raise HTTPException(status_code=400, detail="El inquilino tiene un contrato activo. Use ?force=true")
+    contract = await db.rental_contracts.find_one({"tenant_id": tenant_id})
+    if contract:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Este inquilino tiene historial contractual y no se puede eliminar. "
+                "Conserva el registro y cambia su estado si ya no está activo."
+            ),
+        )
 
-    await get_db().tenants.delete_one({"_id": ObjectId(tenant_id)})
+    result = await db.tenants.delete_one({"_id": ObjectId(tenant_id)})
+    if result.deleted_count != 1:
+        raise HTTPException(status_code=409, detail="El inquilino cambió antes de eliminarse. Actualiza la lista.")
+
+    from rental.security import audit_log
+    await audit_log(
+        admin_user_id=user.get("_id", user.get("id", "")),
+        action="tenant_without_contract_history_deleted",
+        resource_type="tenant",
+        resource_id=tenant_id,
+        request=request,
+        metadata={"tenant_number": tenant.get("tenant_number", "")},
+    )
     return {"success": True, "message": f"Inquilino {tenant.get('tenant_number', '')} eliminado"}
 
 
@@ -1747,6 +1763,7 @@ async def admin_list_maintenance_requests(
     search: str = "",
     page: int = 1,
     limit: int = 50,
+    sort: str = "date",
 ):
     """Admin: List all maintenance requests with server-side pagination + filters.
 
@@ -1755,17 +1772,24 @@ async def admin_list_maintenance_requests(
       - priority: low | medium | high | urgent (or '' for all)
       - search: substring across tenant_name | property_address | title | description
       - page, limit (default 50, max 200)
+      - sort: date (default) | urgency (active first, then priority and newest)
     """
+    from rental.maintenance_workflow import canonical_status, available_statuses
+
     user = await auth_admin(request)
     # Clamp
     page = max(1, int(page or 1))
     limit = max(1, min(int(limit or 50), 200))
 
     query: dict = {}
+    status = status.strip().lower()
+    priority = priority.strip().lower()
     if status:
-        query["status"] = status
+        query["status"] = {"$in": ["pending", "open", "", None]} if status in ("pending", "open") else status
     if priority:
-        query["priority"] = priority
+        aliases = {"urgent": ["urgent", "emergency"], "emergency": ["urgent", "emergency"],
+                   "medium": ["medium", "normal"], "normal": ["medium", "normal"]}
+        query["priority"] = {"$in": aliases[priority]} if priority in aliases else priority
     if search:
         import re as _re
         rg = {"$regex": _re.escape(search), "$options": "i"}
@@ -1781,16 +1805,34 @@ async def admin_list_maintenance_requests(
     total_pages = max(1, (total + limit - 1) // limit)
     page = min(page, total_pages) if total > 0 else 1
     skip = (page - 1) * limit
-    cursor = db.maintenance_requests.find(query).sort("created_at", -1).skip(skip).limit(limit)
+    terminal_statuses = ["completed", "resolved", "cancelled", "closed"]
+    if sort == "urgency":
+        # Rank the whole matching set before pagination, including legacy priorities.
+        cursor = db.maintenance_requests.aggregate([
+            {"$match": query},
+            {"$addFields": {
+                "_sort_finished": {"$cond": [{"$in": [{"$toLower": {"$ifNull": ["$status", ""]}}, terminal_statuses]}, 1, 0]},
+                "_sort_priority": {"$switch": {
+                    "branches": [
+                        {"case": {"$in": [{"$toLower": {"$ifNull": ["$priority", ""]}}, values]}, "then": rank}
+                        for rank, values in enumerate([["urgent", "emergency"], ["high"], ["medium", "normal"], ["low"]])
+                    ], "default": 4,
+                }},
+            }},
+            {"$sort": {"_sort_finished": 1, "_sort_priority": 1, "created_at": -1, "_id": -1}},
+            {"$skip": skip}, {"$limit": limit},
+        ])
+    else:
+        cursor = db.maintenance_requests.find(query).sort([("created_at", -1), ("_id", -1)]).skip(skip).limit(limit)
 
     requests_list = []
     async for r in cursor:
         # Normalize legacy 'open' status to 'pending' for the frontend
-        raw_status = (r.get("status") or "pending").lower()
-        norm_status = "pending" if raw_status == "open" else raw_status
+        norm_status = canonical_status(r.get("status"))
         requests_list.append({
             "id": str(r["_id"]),
             "_id": str(r["_id"]),  # backward compatibility for legacy frontend
+            "request_number": r.get("request_number", ""),
             "tenant_id": r.get("tenant_id", ""),
             "tenant_name": r.get("tenant_name", ""),
             "tenant_email": r.get("tenant_email", ""),
@@ -1803,32 +1845,59 @@ async def admin_list_maintenance_requests(
             "category": r.get("category", ""),
             "priority": r.get("priority", ""),
             "status": norm_status,
+            "available_statuses": available_statuses(norm_status),
             "photos": r.get("photos", []) or [],
             "photo_count": len(r.get("photos", []) or []),
             "created_at": r.get("created_at", "").isoformat() if r.get("created_at") else "",
             "updated_at": r.get("updated_at", "").isoformat() if r.get("updated_at") else "",
             "completed_at": r.get("completed_at", "").isoformat() if r.get("completed_at") else "",
             "admin_notes": r.get("admin_notes", ""),
+            "assigned_to": r.get("assigned_to", ""),
+            "assigned_provider_id": r.get("assigned_provider_id", ""),
+            "assigned_provider_name": r.get("assigned_provider_name", ""),
+            "assigned_at": r.get("assigned_at", "").isoformat() if r.get("assigned_at") else "",
+            "scheduled_start": r.get("scheduled_start", "").isoformat() if r.get("scheduled_start") else "",
+            "scheduled_end": r.get("scheduled_end", "").isoformat() if r.get("scheduled_end") else "",
+            "tenant_presence_required": bool(r.get("tenant_presence_required", False)),
+            "tenant_visible_note": r.get("tenant_visible_note", ""),
+            "notification_language": r.get("notification_language", "es"),
+            "timeline": [
+                {
+                    "status": event.get("status", ""),
+                    "at": event.get("at", "").isoformat() if event.get("at") else "",
+                    "note": event.get("note", ""),
+                }
+                for event in (r.get("timeline", []) or [])
+                if isinstance(event, dict)
+            ],
         })
 
     # Aggregate counts (status breakdown across full filtered set — useful for UI badges)
-    stats = {"open": 0, "pending": 0, "in_progress": 0, "completed": 0, "cancelled": 0, "urgent": 0}
-    try:
-        async for d in db.maintenance_requests.aggregate([
-            {"$match": query},
-            {"$group": {"_id": "$status", "count": {"$sum": 1}}},
-        ]):
-            k = (d.get("_id") or "").lower()
-            if k in stats:
-                stats[k] = d.get("count", 0)
-        # Merge legacy 'open' into 'pending' for UI display
-        stats["pending"] = stats.get("pending", 0) + stats.get("open", 0)
-        stats["open"] = stats["pending"]  # legacy alias for older clients
-        # Count urgent (across all statuses still in query)
-        urgent_q = {**query, "priority": "urgent"}
-        stats["urgent"] = await db.maintenance_requests.count_documents(urgent_q)
-    except Exception:
-        pass
+    stats = {
+        "open": 0, "pending": 0, "reviewing": 0, "assigned": 0,
+        "scheduled": 0, "en_route": 0, "in_progress": 0, "waiting_parts": 0,
+        "completed": 0, "resolved": 0, "cancelled": 0, "closed": 0,
+        "urgent": 0, "active": 0, "finished": 0,
+    }
+    async for d in db.maintenance_requests.aggregate([
+        {"$match": query},
+        {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+    ]):
+        k = (d.get("_id") or "pending").lower()
+        k = "pending" if k == "open" else k
+        count = d.get("count", 0)
+        if k in stats and k not in ("open", "urgent", "active", "finished"):
+            stats[k] += count
+        if k not in terminal_statuses:
+            stats["active"] += count
+        elif k != "cancelled":
+            stats["finished"] += count
+    stats["open"] = stats["pending"]  # Preserve the legacy pending-only alias.
+    # Intersect with all current filters; never replace the requested priority.
+    stats["urgent"] = await db.maintenance_requests.count_documents({"$and": [
+        query, {"priority": {"$in": ["urgent", "emergency"]}},
+        {"status": {"$nin": terminal_statuses}},
+    ]})
 
     return {
         "success": True,
@@ -2108,7 +2177,7 @@ async def tenant_submit_payment(request: Request):
 
 @router.get('/tenant/payment-history')
 async def tenant_payment_history(request: Request):
-    """Tenant: Get detailed payment history"""
+    """Tenant: settled payments and genuine attempts, never future invoices."""
     tenant = await auth_tenant_flex(request)
     
     # Get all contracts for this tenant
@@ -2121,31 +2190,30 @@ async def tenant_payment_history(request: Request):
     if not contract_ids:
         return {"success": True, "payments": [], "total_paid": 0}
     
+    from .tenant_payment_history import (
+        is_payment_timeline_candidate,
+        payment_activity_query,
+        sequential_payment_timeline,
+        serialize_payment_activity,
+    )
+
     cursor = get_db().rental_payments.find(
-        {"contract_id": {"$in": contract_ids}}
-    ).sort("created_at", -1).limit(100)
+        payment_activity_query(contract_ids)
+    ).sort("created_at", -1).limit(300)
     
     payments = []
-    total_paid = 0
     async for p in cursor:
-        amt = p.get("total_paid") or p.get("amount", 0)
-        if p.get("status") in ["completed", "paid"]:
-            total_paid += amt
-        payments.append({
-            "id": str(p["_id"]),
-            "receipt_number": p.get("receipt_number", ""),
-            "amount": p.get("amount", 0),
-            "late_fee": p.get("late_fee", 0),
-            "total_paid": amt,
-            "payment_method": p.get("payment_method", ""),
-            "reference_number": p.get("reference_number", ""),
-            "period_month": p.get("period_month", ""),
-            "period_year": p.get("period_year", 0),
-            "payment_date": p.get("payment_date", ""),
-            "status": p.get("status", ""),
-            "notes": p.get("notes", ""),
-        })
+        if not is_payment_timeline_candidate(p):
+            continue
+        item = serialize_payment_activity(p)
+        payments.append(item)
+
+    payments = sequential_payment_timeline(payments)
+    payments.sort(key=lambda item: item.get("payment_date") or "", reverse=True)
+    payments = payments[:100]
+    total_paid = sum(
+        item["total_paid"] for item in payments
+        if item["status"] == "completed"
+    )
     
     return {"success": True, "payments": payments, "total_paid": total_paid}
-
-

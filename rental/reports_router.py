@@ -104,8 +104,8 @@ async def _build_rent_roll(db, as_of: datetime) -> Dict[str, Any]:
     for c in contracts:
         start_d = _safe_dt(c.get("start_date"))
         end_d = _safe_dt(c.get("end_date"))
-        rent = float(c.get("monthly_rent", 0) or 0)
-        deposit = float(c.get("security_deposit", 0) or 0)
+        rent = float(c.get("rent_amount", c.get("monthly_rent", 0)) or 0)
+        deposit = float(c.get("deposit_amount", c.get("security_deposit", 0)) or 0)
         late_fee = float(c.get("late_fee_amount", 0) or 0)
         prop = properties.get(str(c.get("property_id", "")), {}) if c.get("property_id") else {}
         address = c.get("property_address") or prop.get("address") or prop.get("street") or "—"
@@ -121,7 +121,10 @@ async def _build_rent_roll(db, as_of: datetime) -> Dict[str, Any]:
                 "contract_id": str(c["_id"]),
                 "status": {"$in": list(PENDING_STATUSES)},
             }):
-                outstanding += float(pay.get("amount", 0) or 0) + float(pay.get("late_fee", 0) or 0)
+                total_due = float(pay.get("total_due") or
+                                  (float(pay.get("amount", 0) or 0) + float(pay.get("late_fee", 0) or 0)))
+                total_paid = float(pay.get("total_paid") or 0)
+                outstanding += max(0.0, total_due - total_paid)
         except Exception:
             pass
 
@@ -185,15 +188,27 @@ async def _build_t12(db, end_date: datetime) -> Dict[str, Any]:
     start_window = months[0][0]
     end_window = months[-1][1]
 
+    # Legacy rows may store payment_date as an ISO string while current rows
+    # use BSON datetime. Query by settlement state, then normalize the date in
+    # Python so the T-12 does not silently omit valid historical receipts.
     async for p in db.rental_payments.find({
         "status": {"$in": list(PAID_STATUSES)},
-        "payment_date": {"$gte": start_window, "$lt": end_window},
     }):
-        idx = month_idx(_safe_dt(p.get("payment_date")))
+        payment_dt = _safe_dt(p.get("payment_date") or p.get("paid_at") or p.get("completed_at"))
+        if payment_dt is None or not (start_window <= payment_dt < end_window):
+            continue
+        idx = month_idx(payment_dt)
         if idx is None:
             continue
-        income_by_month[idx] += float(p.get("amount", 0) or 0)
-        late_fees_by_month[idx] += float(p.get("late_fee", 0) or 0)
+        base = float(p.get("amount", 0) or 0)
+        late = float(p.get("late_fee", 0) or 0)
+        recorded = float(p.get("total_paid") or (base + late))
+        # Keep paid cash basis tied to what was actually recorded. Allocate
+        # late fee first up to its documented amount; the remainder is rent.
+        recorded_late = min(max(recorded, 0.0), max(late, 0.0))
+        recorded_rent = max(0.0, recorded - recorded_late)
+        income_by_month[idx] += recorded_rent
+        late_fees_by_month[idx] += recorded_late
 
     # ── EXPENSES: property_expenses by date (fallback created_at) ──
     expense_total = 0.0
@@ -814,14 +829,15 @@ async def _build_annual_tax(db, year: int) -> Dict[str, Any]:
     prop_expense_total = sum(sum(cats.values()) for cats in expenses.values())
 
     # ── Mano de obra de contratistas (provider_payments) + resumen 1099 ──
-    from rental.tax_1099_router import _provider_totals
+    from rental.tax_1099_router import _provider_totals, _nec_threshold, _w9_complete
     totals_1099 = await _provider_totals(year)
+    nec_threshold = await _nec_threshold(year)
     contractors = []
     contractor_total = 0.0
     for pid, t in sorted(totals_1099.items(), key=lambda kv: -(kv[1]["reportable"] + kv[1]["excluded"])):
         p = await db.service_providers.find_one({"_id": pid}) or {}
         w9 = p.get("w9") or {}
-        w9_ok = bool(w9.get("legal_name") and w9.get("tin") and w9.get("address"))
+        w9_ok = _w9_complete(w9)
         paid = t["reportable"] + t["excluded"]
         contractor_total += paid
         contractors.append({
@@ -830,7 +846,7 @@ async def _build_annual_tax(db, year: int) -> Dict[str, Any]:
             "paid": round(paid, 2),
             "reportable": round(t["reportable"], 2),
             "excluded": round(t["excluded"], 2),
-            "needs_1099": t["reportable"] >= 600,
+            "needs_1099": t["reportable"] >= nec_threshold,
             "w9_complete": w9_ok,
             "form_sent": bool((p.get("form_1099_sent") or {}).get(str(year))),
         })

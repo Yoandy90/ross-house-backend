@@ -1209,7 +1209,7 @@ async def tenant_xcel_saving_tips(request: Request, refresh: bool = False):
 async def _generate_tips_with_llm(insights: dict, daily_kwh: list, monthly_kwh: list) -> list:
     """Call Emergent LLM (GPT-4o) to produce ≥3 personalized Spanish tips."""
     try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage  # type: ignore
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage  # type: ignore
     except Exception as e:
         logger.warning(f"emergentintegrations not available: {e}")
         return _fallback_tips(insights)

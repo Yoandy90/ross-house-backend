@@ -411,7 +411,7 @@ async def chatbot_chat(body: ChatMsg, request: Request):
         yield f"data: {json.dumps({'type': 'meta', 'session_id': sid})}\n\n"
         full = ""
         try:
-            from emergentintegrations.llm.chat import LlmChat, UserMessage, TextDelta, StreamDone
+            from missilya_sdk.compat.emergent import LlmChat, UserMessage, TextDelta, StreamDone
             chat = LlmChat(
                 api_key=api_key, session_id=sid, system_message=system
             ).with_model(MODEL_PROVIDER, MODEL_NAME)

@@ -367,7 +367,7 @@ async def _llm_json(system_msg: str, prompt: str, max_retries: int = 1):
     api_key = os.environ.get("EMERGENT_LLM_KEY")
     if not api_key:
         raise HTTPException(status_code=500, detail="EMERGENT_LLM_KEY no configurada")
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    from missilya_sdk.compat.emergent import LlmChat, UserMessage
     last_err = None
     for _ in range(max_retries + 1):
         try:

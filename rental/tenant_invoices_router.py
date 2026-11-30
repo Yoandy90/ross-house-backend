@@ -13,6 +13,8 @@ from bson import ObjectId
 from fastapi import APIRouter, HTTPException, Request
 
 from .shared import get_db, auth_marketplace, serialize
+from .rent_charge_policy import invoice_balance
+from .manual_payment_confirmation import recorded_paid_amount
 
 logger = logging.getLogger("tenant_invoices")
 router = APIRouter()
@@ -72,6 +74,17 @@ def _safe_period(date_value, fallback: str = "") -> str:
     return fallback
 
 
+def _is_unissued_future_rent(payment: dict, current_period: str) -> bool:
+    """Hide untouched future rent rows from invoice history and debt totals."""
+    status = str(payment.get("status") or "").lower()
+    if bool(payment.get("paid")) or status in {"paid", "completed"}:
+        return False
+    if payment.get("charge_attempt"):
+        return False
+    period = payment.get("period") or _safe_period(payment.get("due_date"))
+    return bool(period and period > current_period)
+
+
 @router.get("/tenant/invoices/history")
 async def tenant_invoices_history(
     request: Request,
@@ -93,12 +106,17 @@ async def tenant_invoices_history(
         return {"items": [], "total_count": 0, "summary": {}}
 
     items: List[dict] = []
+    current_period = datetime.now(timezone.utc).strftime("%Y-%m")
 
     # ─── Rent payments ─────────────────────────────────────────
     if type in (None, "rent"):
         async for p in db.rental_payments.find(
-            {"tenant_id": {"$in": tenant_ids}}
+            {"tenant_id": {"$in": tenant_ids},
+             "record_type": {"$ne": "checkout_attempt"},
+             "invoice_id": {"$exists": False}}
         ).sort("payment_date", -1).limit(limit):
+            if _is_unissued_future_rent(p, current_period):
+                continue
             # Real paid flag: only true if explicit flag set OR status indicates payment
             doc_status = (p.get("status") or "").lower()
             paid = bool(p.get("paid", False)) or doc_status in ("paid", "completed")
@@ -115,9 +133,11 @@ async def tenant_invoices_history(
                 "label": "Renta mensual",
                 "subtitle": p.get("notes") or p.get("description") or "",
                 "period": period,
-                "amount": round(total_due, 2),
+                "amount": recorded_paid_amount(p) if paid else round(total_due, 2),
                 "base_amount": round(amount, 2),
                 "late_fee": round(late_fee, 2),
+                "outstanding": 0.0 if paid else invoice_balance(p)["outstanding"],
+                "is_future": bool(period and period > current_period),
                 "paid": paid,
                 "paid_at": _safe_iso(paid_at) if paid_at else None,
                 "due_date": _safe_iso(p.get("due_date")),
@@ -170,6 +190,11 @@ async def tenant_invoices_history(
                 "color": color,
             })
 
+    # The tenant-facing invoice history is a receipt archive. Open and future
+    # obligations belong on the payments screen, where only the next unpaid
+    # month is presented. Accounting rows remain untouched in MongoDB.
+    items = [x for x in items if x.get("paid")]
+
     # ─── Filters ───────────────────────────────────────────────
     if year:
         items = [
@@ -193,7 +218,10 @@ async def tenant_invoices_history(
 
     # ─── Summary ──────────────────────────────────────────────
     total_paid = round(sum(x["amount"] for x in items if x["paid"]), 2)
-    total_pending = round(sum(x["amount"] for x in items if not x["paid"]), 2)
+    pending = [x for x in items if not x["paid"] and x.get("status") not in {"cancelled", "canceled", "refunded"}]
+    current = [x for x in pending if not x.get("is_future")]
+    future = [x for x in pending if x.get("is_future")]
+    total_pending = round(sum(x.get("outstanding", x["amount"]) for x in current), 2)
     years_set = sorted(
         {(x.get("paid_at") or x.get("due_date") or x.get("period") or "")[:4]
          for x in items
@@ -208,7 +236,9 @@ async def tenant_invoices_history(
             "total_paid": total_paid,
             "total_pending": total_pending,
             "paid_count": sum(1 for x in items if x["paid"]),
-            "pending_count": sum(1 for x in items if not x["paid"]),
+            "pending_count": sum(1 for x in current if x.get("outstanding", x["amount"]) > 0),
+            "total_future": round(sum(x.get("outstanding", x["amount"]) for x in future), 2),
+            "future_count": len(future),
         },
         "filters": {
             "available_years": [y for y in years_set if y],
@@ -220,56 +250,23 @@ async def tenant_invoices_history(
 
 @router.get("/tenant/invoices/{invoice_id}/pdf")
 async def tenant_invoice_pdf(invoice_id: str, request: Request):
-    """Download the PDF for a specific invoice. Currently supports rent payments
-    (uses existing rental_pdf_service). Utility bills will be supported in Fase 2."""
-    user = await auth_marketplace(request)
-    db = get_db()
-    tenant_ids = await _resolve_tenant_ids_for_user(user)
-
-    # Try rental_payments first
-    payment = None
+    """Download a canonical settled rent receipt (utilities remain separate)."""
+    # Rent receipts have one authorization/integrity implementation. Reuse it
+    # here so the mobile invoices endpoint cannot drift from the direct receipt
+    # endpoint on tenant, contract, property, settlement or amount checks.
     try:
-        payment = await db.rental_payments.find_one({"_id": ObjectId(invoice_id)})
-    except Exception:
-        pass
-
-    if payment:
-        if payment.get("tenant_id") not in tenant_ids:
-            raise HTTPException(status_code=403, detail="No autorizado")
-
-        contract = None
-        if payment.get("contract_id"):
-            try:
-                contract = await db.rental_contracts.find_one({"_id": ObjectId(payment["contract_id"])})
-            except Exception:
-                pass
-
-        # Find the tenant doc for the PDF
-        tenant_doc = None
-        for tid in tenant_ids:
-            try:
-                t = await db.tenants.find_one({"_id": ObjectId(tid)})
-                if t:
-                    tenant_doc = t
-                    break
-            except Exception:
-                continue
-        if not tenant_doc:
-            tenant_doc = user  # fall back to user shape
-
-        from rental_pdf_service import generate_rental_receipt_pdf
-        pdf_b64 = generate_rental_receipt_pdf(
-            payment=serialize(payment),
-            contract=serialize(contract) if contract else None,
-            tenant=serialize(tenant_doc),
+        from rental.tenant_receipt_security_router import secure_tenant_payment_receipt
+        result = await secure_tenant_payment_receipt(invoice_id, request)
+        result["filename"] = result.get("filename", f"Receipt_{invoice_id}.pdf").replace(
+            "Receipt_", "Recibo_Renta_", 1
         )
-        receipt_num = payment.get("receipt_number", invoice_id)
-        return {
-            "success": True,
-            "pdf_base64": pdf_b64,
-            "filename": f"Recibo_Renta_{receipt_num}.pdf",
-            "type": "rent",
-        }
+        result["type"] = "rent"
+        return result
+    except HTTPException as exc:
+        # Only a genuine "not found" falls through to the utility lookup.
+        # Authorization/integrity failures must remain fail-closed.
+        if exc.status_code != 404:
+            raise
 
     # Utility bill case (PDF generation not yet implemented for utilities)
     try:
