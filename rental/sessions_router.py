@@ -11,7 +11,7 @@ import logging
 from datetime import datetime, timezone
 
 import jwt
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from .shared import (get_db, auth_marketplace, auth_admin, TENANT_JWT_SECRET)
 from .security import audit_log
@@ -35,10 +35,18 @@ def _decode_no_session_check(request: Request) -> dict:
 
 
 @router.post("/auth/logout")
-async def logout(request: Request):
+async def logout(request: Request, response: Response):
     """Revoke the CURRENT session. Idempotent — success even if already revoked.
     Legacy tokens (no sid) get success too (client clears local storage)."""
-    payload = _decode_no_session_check(request)
+    from rental.admin_cookie_session import COOKIE_NAME, clear_admin_cookie
+    try:
+        payload = _decode_no_session_check(request)
+    except HTTPException:
+        # An expired/invalid admin cookie must still be clearable.
+        if COOKIE_NAME in request.cookies:
+            clear_admin_cookie(request, response)
+            return {"success": True}
+        raise
     sid = payload.get("sid")
     if sid:
         now = datetime.now(timezone.utc)
@@ -50,6 +58,7 @@ async def logout(request: Request):
             await audit_log(admin_user_id=payload.get("user_id", ""),
                             action="logout", resource_type="session",
                             resource_id=sid, request=request)
+    clear_admin_cookie(request, response)
     return {"success": True}
 
 

@@ -381,6 +381,10 @@ import os
 _ENV = os.environ.get("ENVIRONMENT", "").lower()
 _IS_DEV = _ENV in ("development", "dev", "local")
 
+# Admin website session cookie -> Authorization header (rental/admin_cookie_session.py)
+from rental.admin_cookie_session import AdminCookieAuthMiddleware
+app.add_middleware(AdminCookieAuthMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"] if _IS_DEV else ALLOWED_ORIGINS,
