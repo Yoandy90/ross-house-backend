@@ -148,7 +148,7 @@ async def _llm_analyze(lease: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, 
     if not api_key:
         return _rule_based_recommendation(lease, ctx)
     try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage
         system_prompt = (
             "Eres el CFO virtual de Ross House Rentals. Analizas si conviene renovar el "
             "contrato de arrendamiento. Devuelve SOLO JSON con:\n"
@@ -172,7 +172,7 @@ async def _llm_analyze(lease: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, 
             "market_signals": ctx,
         }
         chat = LlmChat(api_key=api_key, session_id=f"lease_renewal_{uuid4()}", system_message=system_prompt).with_model(MODEL_PROVIDER, MODEL_NAME)
-        from emergentintegrations.llm.chat import UserMessage as UM
+        from missilya_sdk.compat.emergent import UserMessage as UM
         raw = await chat.send_message(UM(text=f"Analiza y devuelve JSON:\n```json\n{json.dumps(payload, default=str, ensure_ascii=False, indent=2)}\n```"))
         text = str(raw or "").strip()
         if text.startswith("```"):

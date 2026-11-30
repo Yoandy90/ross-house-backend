@@ -3,9 +3,10 @@
 - Suma pagos 'paid' del año por proveedor (colección provider_payments).
 - REGLA IRS: pagos con tarjeta o redes de terceros (PayPal/Venmo/CashApp/Stripe card)
   NO van en 1099-NEC (los reporta el procesador en 1099-K). Cash/check/Zelle/ACH/wire SÍ.
-- Umbral: $600+/año → requiere 1099-NEC.
-- W-9 del proveedor se guarda en service_providers.w9 {legal_name, business_name,
-  tax_classification, tin_type, tin, address, city, state, zip}.
+- Umbral por año fiscal: $600 hasta 2025; $2,000 en 2026. Los años posteriores
+  se pueden ajustar en app_settings.tax_1099.reporting_thresholds.
+- El TIN del W-9 se cifra con VAULT_ENCRYPTION_KEY. Las respuestas normales
+  exponen solo los últimos cuatro dígitos.
 - Payer (tu LLC) en app_settings {_id:'tax_1099'}.
 - PDF: formulario sustituto Copy B (para el proveedor) con reportlab.
   NOTA: la Copy A al IRS se presenta electrónicamente (IRIS/Tax1099) — el CSV
@@ -15,12 +16,18 @@ import io
 import os
 import asyncio
 import logging
+import hashlib
+import json
+import re
+import base64
+import uuid
 from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from rental.shared import get_db, auth_admin
-from rental.pii_crypto import decrypt_field, encrypt_field
+from rental.pii_crypto import decrypt_field
+from rental.vault_router import encrypt as vault_encrypt, decrypt as vault_decrypt
 
 try:
     from zoneinfo import ZoneInfo
@@ -34,6 +41,20 @@ logger = logging.getLogger(__name__)
 # Métodos reportables en 1099-NEC (el resto los cubre 1099-K del procesador)
 NEC_METHODS = ("cash", "check", "zelle", "wire", "stripe_ach", "other")
 EXCLUDED_METHODS = ("stripe_card", "paypal", "venmo", "cashapp")
+NEC_BASE_THRESHOLDS = {2025: 600.0, 2026: 2000.0}
+W9_REVISION = "March 2024"
+W9_FORM_VERSION = "Form W-9 (Rev. 3-2024)"
+VALID_TAX_CLASSIFICATIONS = {
+    "individual", "sole_proprietor", "c_corporation", "s_corporation",
+    "partnership", "trust_estate", "llc_c", "llc_s", "llc_p", "other",
+}
+US_STATE_CODES = {
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID",
+    "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS",
+    "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK",
+    "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
+    "WI", "WY", "DC", "AS", "GU", "MP", "PR", "VI",
+}
 
 DEFAULT_PAYER = {
     "name": "Ross House Rentals LLC",
@@ -43,20 +64,302 @@ DEFAULT_PAYER = {
     "phone": "(806) 934-2018",
 }
 
+IRS_W9_TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "assets", "fw9.pdf")
+
+
+def _w9_classification_fields(classification: str) -> dict:
+    """Map our canonical classification to the official W-9 line 3a fields."""
+    prefix = "topmostSubform[0].Page1[0].Boxes3a-b_ReadOrder[0]."
+    choices = {
+        "individual": (prefix + "c1_1[0]", "/1"),
+        "sole_proprietor": (prefix + "c1_1[0]", "/1"),
+        "c_corporation": (prefix + "c1_1[1]", "/2"),
+        "s_corporation": (prefix + "c1_1[2]", "/3"),
+        "partnership": (prefix + "c1_1[3]", "/4"),
+        "trust_estate": (prefix + "c1_1[4]", "/5"),
+        "llc_c": (prefix + "c1_1[5]", "/6"),
+        "llc_s": (prefix + "c1_1[5]", "/6"),
+        "llc_p": (prefix + "c1_1[5]", "/6"),
+        "other": (prefix + "c1_1[6]", "/7"),
+    }
+    field, value = choices[classification]
+    result = {field: value}
+    if classification.startswith("llc_"):
+        result[prefix + "f1_03[0]"] = classification[-1].upper()
+    elif classification == "other":
+        result[prefix + "f1_04[0]"] = "Other"
+    return result
+
+
+def build_official_w9_pdf(provider: dict, w9: dict, payer: dict) -> bytes:
+    """Fill the official IRS W-9 and retain all six original pages."""
+    from pypdf import PdfReader, PdfWriter
+    from reportlab.pdfgen import canvas
+
+    tin = _w9_tin(w9)
+    root = "topmostSubform[0].Page1[0]."
+    fields = {
+        root + "f1_01[0]": w9.get("legal_name") or "",
+        root + "f1_02[0]": w9.get("business_name") or "",
+        root + "f1_05[0]": w9.get("exempt_payee_code") or "",
+        root + "f1_06[0]": w9.get("fatca_code") or "",
+        root + "Address_ReadOrder[0].f1_07[0]": w9.get("address") or "",
+        root + "Address_ReadOrder[0].f1_08[0]": ", ".join(filter(None, [
+            w9.get("city") or "", w9.get("state") or "", w9.get("zip") or "",
+        ])),
+        # The official requester field is narrow; the address is optional and
+        # the complete payer address remains in the protected company record.
+        root + "f1_09[0]": payer.get("name") or "",
+    }
+    fields.update(_w9_classification_fields(w9.get("tax_classification") or "individual"))
+    if w9.get("foreign_partners"):
+        fields[root + "Boxes3a-b_ReadOrder[0].c1_2[0]"] = "/1"
+    if w9.get("tin_type") == "ein":
+        fields[root + "f1_14[0]"], fields[root + "f1_15[0]"] = tin[:2], tin[2:]
+    else:
+        fields[root + "f1_11[0]"] = tin[:3]
+        fields[root + "f1_12[0]"] = tin[3:5]
+        fields[root + "f1_13[0]"] = tin[5:]
+
+    reader = PdfReader(IRS_W9_TEMPLATE)
+    writer = PdfWriter()
+    writer.append(reader)
+    writer.update_page_form_field_values(writer.pages[0], fields, auto_regenerate=False)
+
+    # The IRS file has no AcroForm signature/date controls; overlay those two
+    # fields while preserving the official form and all of its instructions.
+    overlay_buffer = io.BytesIO()
+    overlay = canvas.Canvas(overlay_buffer, pagesize=(612, 792))
+    overlay.setFont("Helvetica", 8)
+    overlay.drawString(120, 194, str(w9.get("signature") or w9.get("legal_name") or "")[:70])
+    signed_at = w9.get("signed_at")
+    if isinstance(signed_at, str):
+        signed_at = datetime.fromisoformat(signed_at.replace("Z", "+00:00"))
+    overlay.drawString(410, 194, signed_at.strftime("%m/%d/%Y") if signed_at else "")
+    if w9.get("backup_withholding_status") == "subject":
+        overlay.setStrokeColorRGB(0.75, 0, 0)
+        overlay.setLineWidth(1.5)
+        overlay.line(54, 278, 558, 290)
+        overlay.line(54, 290, 558, 278)
+    overlay.save()
+    overlay_buffer.seek(0)
+    writer.pages[0].merge_page(PdfReader(overlay_buffer).pages[0])
+
+    output = io.BytesIO()
+    writer.write(output)
+    return output.getvalue()
+
+
+async def archive_w9_document(db, provider_id: str, provider: dict, w9: dict) -> dict:
+    """Generate and encrypt a new immutable official W-9 document revision."""
+    payer = await _get_payer()
+    pdf = build_official_w9_pdf(provider, w9, payer)
+    now = datetime.now(timezone.utc)
+    document_id = str(uuid.uuid4())
+    document = {
+        "_id": document_id,
+        "provider_id": str(provider_id),
+        "document_type": "w9",
+        "title": "Form W-9",
+        "form_version": W9_FORM_VERSION,
+        "filename": f"W9-{str(provider_id)[-8:]}.pdf",
+        "mime_type": "application/pdf",
+        "content_ciphertext": vault_encrypt(base64.b64encode(pdf).decode("ascii")),
+        "sha256": hashlib.sha256(pdf).hexdigest(),
+        "signed_at": w9.get("signed_at"),
+        "created_at": now,
+        "is_current": True,
+    }
+    await db.contractor_tax_documents.insert_one(document)
+    await db.contractor_tax_documents.update_many(
+        {
+            "_id": {"$ne": document_id},
+            "provider_id": str(provider_id),
+            "document_type": "w9",
+            "is_current": True,
+        },
+        {"$set": {"is_current": False, "superseded_at": now}},
+    )
+    return document
+
+
+def _safe_tax_document(document: dict) -> dict:
+    return {
+        "id": str(document.get("_id") or ""),
+        "provider_id": str(document.get("provider_id") or ""),
+        "document_type": document.get("document_type") or "",
+        "title": document.get("title") or "",
+        "form_version": document.get("form_version") or "",
+        "filename": document.get("filename") or "",
+        "signed_at": document.get("signed_at").isoformat() if isinstance(document.get("signed_at"), datetime) else document.get("signed_at"),
+        "created_at": document.get("created_at").isoformat() if isinstance(document.get("created_at"), datetime) else document.get("created_at"),
+        "is_current": bool(document.get("is_current", False)),
+    }
+
+
+def _tax_document_pdf(document: dict) -> bytes:
+    try:
+        pdf = base64.b64decode(vault_decrypt(document["content_ciphertext"]), validate=True)
+        if not pdf.startswith(b"%PDF-") or hashlib.sha256(pdf).hexdigest() != document.get("sha256"):
+            raise ValueError("tax document integrity check failed")
+        return pdf
+    except Exception as exc:
+        logger.error("Tax document could not be decrypted: %s", document.get("_id"))
+        raise HTTPException(status_code=500, detail="tax_document_unavailable") from exc
+
 
 async def _get_payer() -> dict:
     doc = await get_db().app_settings.find_one({"_id": "tax_1099"}) or {}
     return {**DEFAULT_PAYER, **{k: v for k, v in doc.items() if k != "_id"}}
 
 
-def _w9_tin(w9: dict) -> str:
-    """The W-9 TIN in clear text (stored encrypted; older records plaintext)."""
-    return decrypt_field((w9 or {}).get("tin", ""))
-
-
 def _mask_tin(tin: str) -> str:
     t = (tin or "").replace("-", "").strip()
     return f"***-**-{t[-4:]}" if len(t) >= 4 else ""
+
+
+def _w9_tin(w9: dict) -> str:
+    """Return a TIN only for an internal tax operation.
+
+    Plaintext support is intentionally read-only for legacy records. Every new
+    or edited W-9 is written as ciphertext.
+    """
+    ciphertext = str((w9 or {}).get("tin_ciphertext") or "")
+    if ciphertext:
+        return vault_decrypt(ciphertext)
+    # Production records written before the electronic W-9 flow keep the TIN in
+    # `tin`, either as pii_crypto ciphertext ("enc:v1:...") or legacy plaintext;
+    # decrypt_field handles both.
+    return decrypt_field(str((w9 or {}).get("tin") or ""))
+
+
+def _w9_complete(w9: dict) -> bool:
+    w9 = w9 or {}
+    has_attestation = bool(w9.get("signed_at"))
+    # Legacy admin-entered/paper W-9s predate the electronic signature fields.
+    # Keep them usable for tax reporting while every new submission is signed.
+    if w9.get("tin") and not w9.get("tin_ciphertext"):
+        has_attestation = has_attestation or bool(w9.get("updated_at"))
+    return bool(
+        w9.get("legal_name")
+        and _w9_tin(w9)
+        and w9.get("address")
+        and has_attestation
+    )
+
+
+def _w9_masked(w9: dict) -> str:
+    last4 = str((w9 or {}).get("tin_last4") or "")
+    return f"***-**-{last4}" if len(last4) == 4 else _mask_tin(_w9_tin(w9))
+
+
+async def _nec_threshold(year: int) -> float:
+    cfg = await get_db().app_settings.find_one({"_id": "tax_1099"}) or {}
+    override = (cfg.get("reporting_thresholds") or {}).get(str(year))
+    if override is not None:
+        try:
+            value = float(override)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    if year <= 2025:
+        return NEC_BASE_THRESHOLDS[2025]
+    # 2026 starts at $2,000 and is inflation-adjusted later. Administrators can
+    # set the published amount per tax year without a code deployment.
+    return NEC_BASE_THRESHOLDS[2026]
+
+
+async def record_w9_audit(db, provider_id: str, event: str, w9: dict, request: Request) -> None:
+    """Append a non-sensitive W-9 event for electronic-submission traceability."""
+    try:
+        await db.w9_audit_log.insert_one({
+            "provider_id": str(provider_id),
+            "event": event,
+            "source": w9.get("source") or "",
+            "tin_last4": w9.get("tin_last4") or "",
+            "submission_hash": w9.get("submission_hash") or "",
+            "certification_revision": w9.get("certification_revision") or W9_REVISION,
+            "ip": request.client.host if request.client else "",
+            "user_agent": request.headers.get("user-agent", "")[:500],
+            "created_at": datetime.now(timezone.utc),
+        })
+    except Exception as exc:
+        logger.warning("W-9 audit event could not be stored: %s", exc)
+
+
+def build_w9_submission(data: dict, request: Request, *, source: str) -> dict:
+    """Validate and encrypt an electronically signed substitute Form W-9."""
+    legal_name = str(data.get("legal_name") or "").strip()
+    business_name = str(data.get("business_name") or "").strip()
+    tin = "".join(ch for ch in str(data.get("tin") or "") if ch.isdigit())
+    tin_type = str(data.get("tin_type") or "ssn").lower()
+    tax_classification = str(data.get("tax_classification") or "individual").lower()
+    address = str(data.get("address") or "").strip()
+    city = str(data.get("city") or "").strip()
+    state = str(data.get("state") or "").strip().upper()[:2]
+    zip_code = str(data.get("zip") or "").strip()
+    signature = str(data.get("signature") or "").strip()
+    certifications = data.get("certifications") or {}
+    backup_status = str(data.get("backup_withholding_status") or "").strip().lower()
+    if not backup_status:
+        backup_status = "not_subject" if certifications.get("not_backup_withholding") is True else "subject"
+
+    if data.get("us_person") is not True:
+        raise HTTPException(status_code=422, detail="w9_us_person_required")
+    if not legal_name:
+        raise HTTPException(status_code=422, detail="w9_legal_name_required")
+    if tax_classification not in VALID_TAX_CLASSIFICATIONS:
+        raise HTTPException(status_code=422, detail="w9_tax_classification_invalid")
+    if tin_type not in ("ssn", "ein") or len(tin) != 9:
+        raise HTTPException(status_code=422, detail="w9_tin_invalid")
+    if not (address and city and state in US_STATE_CODES and
+            re.fullmatch(r"\d{5}(?:-\d{4})?", zip_code)):
+        raise HTTPException(status_code=422, detail="w9_address_required")
+    required_certifications = ("tin_correct", "us_person", "fatca_correct")
+    if (not data.get("certified") or backup_status not in {"not_subject", "subject"}
+            or any(certifications.get(key) is not True for key in required_certifications)):
+        raise HTTPException(status_code=422, detail="w9_certification_required")
+    if len(signature) < 2:
+        raise HTTPException(status_code=422, detail="w9_signature_required")
+
+    signed_at = datetime.now(timezone.utc)
+    ciphertext = vault_encrypt(tin)
+    audit_payload = {
+        "legal_name": legal_name,
+        "business_name": business_name,
+        "tax_classification": tax_classification,
+        "tin_type": tin_type,
+        "tin_last4": tin[-4:],
+        "address": address,
+        "city": city,
+        "state": state,
+        "zip": zip_code,
+        "signature": signature,
+        "signed_at": signed_at.isoformat(),
+        "revision": W9_REVISION,
+    }
+    return {
+        **audit_payload,
+        "signed_at": signed_at,
+        "tin_ciphertext": ciphertext,
+        "exempt_payee_code": str(data.get("exempt_payee_code") or "").strip(),
+        "fatca_code": str(data.get("fatca_code") or "").strip(),
+        "foreign_partners": bool(data.get("foreign_partners", False)),
+        "certifications": {
+            **{key: True for key in required_certifications},
+            "not_backup_withholding": backup_status == "not_subject",
+        },
+        "backup_withholding_status": backup_status,
+        "certified": True,
+        "certification_revision": W9_REVISION,
+        "source": source,
+        "submission_ip": request.client.host if request.client else "",
+        "submission_user_agent": request.headers.get("user-agent", "")[:500],
+        "submission_hash": hashlib.sha256(json.dumps(audit_payload, sort_keys=True).encode()).hexdigest(),
+        "updated_at": signed_at,
+    }
 
 
 def _year_range(year: int):
@@ -88,13 +391,14 @@ async def summary_1099(request: Request, year: int = 0):
     await auth_admin(request)
     db = get_db()
     year = year or datetime.utcnow().year
+    threshold = await _nec_threshold(year)
     totals = await _provider_totals(year)
     providers = {p["_id"]: p async for p in db.service_providers.find({})}
     rows = []
     for pid, t in totals.items():
         p = providers.get(pid, {})
         w9 = p.get("w9") or {}
-        w9_complete = bool(w9.get("legal_name") and w9.get("tin") and w9.get("address"))
+        w9_complete = _w9_complete(w9)
         rows.append({
             "provider_id": pid,
             "name": p.get("name", "(eliminado)"),
@@ -102,16 +406,16 @@ async def summary_1099(request: Request, year: int = 0):
             "reportable": round(t["reportable"], 2),
             "excluded": round(t["excluded"], 2),
             "payments_count": t["count"],
-            "needs_1099": t["reportable"] >= 600,
+            "needs_1099": t["reportable"] >= threshold,
             "w9_complete": w9_complete,
             "w9": {**{k: w9.get(k, "") for k in
                       ("legal_name", "business_name", "tax_classification",
                        "tin_type", "address", "city", "state", "zip")},
-                   "tin_masked": _mask_tin(_w9_tin(w9))},
+                   "tin_masked": _w9_masked(w9)},
         })
     rows.sort(key=lambda r: -r["reportable"])
     payer = await _get_payer()
-    return {"success": True, "year": year, "rows": rows,
+    return {"success": True, "year": year, "reporting_threshold": threshold, "rows": rows,
             "payer": payer, "payer_complete": bool(payer.get("ein")),
             "totals": {
                 "providers_needing_1099": sum(1 for r in rows if r["needs_1099"]),
@@ -144,19 +448,66 @@ async def save_w9(provider_id: str, request: Request):
     if not p:
         raise HTTPException(status_code=404, detail="Proveedor no encontrado")
     data = await request.json()
-    w9 = p.get("w9") or {}
-    for k in ("legal_name", "business_name", "tax_classification", "tin_type",
-              "address", "city", "state", "zip"):
-        if k in data:
-            w9[k] = str(data[k]).strip()
-    if "tin" in data:
-        tin = str(data["tin"]).replace("-", "").replace(" ", "")
-        if tin and not (tin.isdigit() and len(tin) == 9):
-            raise HTTPException(status_code=400, detail="TIN debe tener 9 dígitos")
-        w9["tin"] = encrypt_field(tin)  # SSN/EIN encrypted at rest
-    w9["updated_at"] = datetime.utcnow()
+    current = p.get("w9") or {}
+    merged = {
+        key: current.get(key) for key in (
+            "legal_name", "business_name", "tax_classification", "tin_type",
+            "address", "city", "state", "zip", "exempt_payee_code",
+            "fatca_code", "foreign_partners",
+        )
+    }
+    merged.update(data)
+    data = merged
+    if "tin" not in data:
+        data["tin"] = _w9_tin(current)
+    data.setdefault("signature", data.get("legal_name") or current.get("legal_name"))
+    data.setdefault("certified", True)
+    data.setdefault("us_person", True)
+    data.setdefault("certifications", {
+        "tin_correct": True, "not_backup_withholding": True,
+        "us_person": True, "fatca_correct": True,
+    })
+    try:
+        w9 = build_w9_submission(data, request, source="admin")
+    except HTTPException as exc:
+        if exc.detail == "w9_tin_invalid":
+            raise HTTPException(status_code=400, detail="TIN debe tener 9 dígitos") from exc
+        raise
+    await archive_w9_document(db, provider_id, p, w9)
     await db.service_providers.update_one({"_id": provider_id}, {"$set": {"w9": w9}})
+    await record_w9_audit(db, provider_id, "admin_w9_saved", w9, request)
     return {"success": True}
+
+
+@router.get('/admin/contractor-tax-documents')
+async def admin_contractor_tax_documents(request: Request, provider_id: str = ""):
+    await auth_admin(request)
+    query = {"provider_id": provider_id} if provider_id else {}
+    cursor = get_db().contractor_tax_documents.find(query).sort("created_at", -1).limit(500)
+    return {"success": True, "documents": [_safe_tax_document(row) async for row in cursor]}
+
+
+@router.get('/admin/contractor-tax-documents/{document_id}/download')
+async def admin_contractor_tax_document_download(document_id: str, request: Request):
+    admin = await auth_admin(request)
+    document = await get_db().contractor_tax_documents.find_one({"_id": document_id})
+    if not document:
+        raise HTTPException(status_code=404, detail="tax_document_not_found")
+    try:
+        await get_db().w9_audit_log.insert_one({
+            "provider_id": document.get("provider_id") or "",
+            "document_id": document_id,
+            "event": "admin_w9_downloaded",
+            "actor": str(admin.get("email") or admin.get("_id") or "admin"),
+            "created_at": datetime.now(timezone.utc),
+        })
+    except Exception as exc:
+        logger.warning("W-9 download audit could not be stored: %s", exc)
+    filename = re.sub(r"[^A-Za-z0-9_.-]", "-", document.get("filename") or "W9.pdf")
+    return Response(
+        content=_tax_document_pdf(document), media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"', "Cache-Control": "no-store"},
+    )
 
 
 IRS_1099NEC_TEMPLATE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -291,6 +642,7 @@ async def export_1099_csv(request: Request, year: int = 0):
     await auth_admin(request)
     db = get_db()
     year = year or datetime.utcnow().year
+    threshold = await _nec_threshold(year)
     totals = await _provider_totals(year)
     payer = await _get_payer()
     lines = ["payer_name,payer_ein,payer_address,tax_year,recipient_name,recipient_business,"
@@ -304,7 +656,7 @@ async def export_1099_csv(request: Request, year: int = 0):
     for pid, t in totals.items():
         p = await db.service_providers.find_one({"_id": pid}) or {}
         w9 = p.get("w9") or {}
-        w9_ok = bool(w9.get("legal_name") and w9.get("tin") and w9.get("address"))
+        w9_ok = _w9_complete(w9)
         lines.append(",".join([
             q(payer.get("name")), q(payer.get("ein")),
             q(f"{payer.get('address')}, {payer.get('city')}, {payer.get('state')} {payer.get('zip')}"),
@@ -314,7 +666,7 @@ async def export_1099_csv(request: Request, year: int = 0):
             q(w9.get("address", "")), q(w9.get("city", "")), q(w9.get("state", "")),
             q(w9.get("zip", "")),
             f"{t['reportable']:.2f}",
-            "YES" if t["reportable"] >= 600 else "NO",
+            "YES" if t["reportable"] >= threshold else "NO",
             "YES" if w9_ok else "NO",
         ]))
     return Response(content="\n".join(lines), media_type="text/csv", headers={
@@ -322,7 +674,7 @@ async def export_1099_csv(request: Request, year: int = 0):
 
 
 # ═══════════════════════════════════════════════════════════════
-# Alerta automática: contratista cruza $600 → genera 1099-NEC y avisa
+# Alerta automática: contratista cruza el umbral anual → genera 1099-NEC y avisa
 # + Recordatorio de deadline (31 de enero) con dirección de envío
 # ═══════════════════════════════════════════════════════════════
 
@@ -374,12 +726,13 @@ def _w9_address_html(w9: dict) -> str:
 
 
 async def check_1099_threshold(provider_id: str):
-    """Llamar tras registrar/marcar un pago 'paid'. Si el contratista cruza $600
+    """Llamar tras registrar/marcar un pago 'paid'. Si cruza el umbral anual
     reportables en el año: genera el 1099-NEC oficial (si tiene W-9) y alerta al
     admin por email (una sola vez por año)."""
     try:
         db = get_db()
         year = datetime.utcnow().year
+        threshold = await _nec_threshold(year)
         start, end = _year_range(year)
         total = 0.0
         async for row in db.provider_payments.aggregate([
@@ -388,14 +741,14 @@ async def check_1099_threshold(provider_id: str):
                             "method": {"$nin": list(EXCLUDED_METHODS)}}},
                 {"$group": {"_id": None, "t": {"$sum": "$amount"}}}]):
             total = row["t"]
-        if total < 600:
+        if total < threshold:
             return
         p = await db.service_providers.find_one({"_id": provider_id})
         if not p or (p.get("tax_1099_alerts") or {}).get(str(year)):
             return  # ya alertado este año
 
         w9 = p.get("w9") or {}
-        w9_ok = bool(w9.get("legal_name") and w9.get("tin") and w9.get("address"))
+        w9_ok = _w9_complete(w9)
         payer = await _get_payer()
         attachment = None
         w9_requested = False
@@ -413,7 +766,7 @@ async def check_1099_threshold(provider_id: str):
                 logger.warning(f"[1099] W-9 request automático falló: {e}")
 
         name = p.get("name", "Contratista")
-        subject = f"📋 1099-NEC requerido: {name} superó $600 en {year} (${total:,.2f})"
+        subject = f"📋 1099-NEC requerido: {name} superó ${threshold:,.0f} en {year} (${total:,.2f})"
         html = f"""
         <div style="font-family:system-ui,Arial,sans-serif;max-width:600px;margin:0 auto">
           <div style="background:#0f172a;color:#fff;padding:18px 22px;border-radius:12px 12px 0 0">
@@ -422,7 +775,7 @@ async def check_1099_threshold(provider_id: str):
           <div style="border:1px solid #e2e8f0;border-top:0;padding:22px;border-radius:0 0 12px 12px">
             <p><b>{name}</b>{f" ({p.get('company_name')})" if p.get('company_name') else ""} acumula
             <b style="color:#b91c1c">${total:,.2f}</b> en pagos reportables (cash/check/Zelle/ACH/wire)
-            en {year} — supera el umbral de $600 del IRS y <b>requiere formulario 1099-NEC</b>.</p>
+            en {year} — supera el umbral de ${threshold:,.0f} y <b>requiere formulario 1099-NEC</b>.</p>
             <table style="width:100%;border-collapse:collapse;font-size:14px;margin:12px 0">
               <tr><td style="padding:6px 0;color:#64748b">W-9:</td>
                   <td>{"✅ Completo" if w9_ok else ("📩 <b>Se le envió automáticamente el W-9 digital</b> — te aviso cuando lo complete" if w9_requested else "<b style='color:#b91c1c'>❌ FALTA — pídeselo ahora para evitar retención del 24% (backup withholding)</b>")}</td></tr>
@@ -450,7 +803,7 @@ async def check_1099_threshold(provider_id: str):
                 "pdf_attached": bool(attachment),
                 "email_sent": sent,
             }}})
-        logger.info(f"[1099] alerta $600 enviada para {name} (${total:,.2f}, email={sent})")
+        logger.info(f"[1099] alerta de umbral enviada para {name} (${total:,.2f}, email={sent})")
     except Exception as e:
         logger.exception(f"[1099] check_1099_threshold falló para {provider_id}: {e}")
 
@@ -466,16 +819,17 @@ async def send_1099_deadline_reminder(db, year: int = 0) -> dict:
     """Email al admin con la lista de 1099-NEC a enviar antes del 31 de enero:
     contratista, monto, estado del W-9 y DIRECCIÓN DE ENVÍO de la Copy B."""
     year = year or (datetime.utcnow().year - 1)  # en enero se reporta el año anterior
+    threshold = await _nec_threshold(year)
     totals = await _provider_totals(year)
     providers = {p["_id"]: p async for p in db.service_providers.find({})}
     rows, n, missing_w9 = "", 0, 0
     for pid, t in sorted(totals.items(), key=lambda kv: -kv[1]["reportable"]):
-        if t["reportable"] < 600:
+        if t["reportable"] < threshold:
             continue
         n += 1
         p = providers.get(pid, {})
         w9 = p.get("w9") or {}
-        w9_ok = bool(w9.get("legal_name") and w9.get("tin") and w9.get("address"))
+        w9_ok = _w9_complete(w9)
         if not w9_ok:
             missing_w9 += 1
         rows += f"""
@@ -487,8 +841,8 @@ async def send_1099_deadline_reminder(db, year: int = 0) -> dict:
           <td style="padding:8px 6px;font-size:12px">{_w9_address_html(w9)}</td>
         </tr>"""
     if n == 0:
-        logger.info(f"[1099] deadline reminder: sin contratistas ≥$600 en {year}")
-        return {"success": True, "sent": 0, "skipped": f"Sin contratistas con $600+ en {year}"}
+        logger.info(f"[1099] deadline reminder: sin contratistas sobre umbral en {year}")
+        return {"success": True, "sent": 0, "skipped": f"Sin contratistas con ${threshold:,.0f}+ en {year}"}
 
     subject = f"🚨 1099-NEC {year}: {n} contratista(s) — enviar antes del 31 de enero"
     html = f"""
@@ -541,21 +895,22 @@ COPYB_FIRE_DATE = (1, 15)
 
 
 async def send_copyb_batch(db, year: int = 0) -> dict:
-    """Envía la Copy B por email a todos los contratistas ≥$600 con W-9 completo
+    """Envía la Copy B a contratistas sobre el umbral anual con W-9 completo
     y email registrado (salta los ya enviados ese año). Devuelve el detalle y
     manda un resumen al admin con los que quedan pendientes de envío postal."""
     year = year or (datetime.utcnow().year - 1)
+    threshold = await _nec_threshold(year)
     totals = await _provider_totals(year)
     payer = await _get_payer()
     sent, no_email, no_w9, already = [], [], [], []
     for pid, t in sorted(totals.items(), key=lambda kv: -kv[1]["reportable"]):
-        if t["reportable"] < 600:
+        if t["reportable"] < threshold:
             continue
         p = await db.service_providers.find_one({"_id": pid})
         if not p:
             continue
         w9 = p.get("w9") or {}
-        w9_ok = bool(w9.get("legal_name") and w9.get("tin") and w9.get("address"))
+        w9_ok = _w9_complete(w9)
         entry = {"name": p.get("name", "?"), "amount": round(t["reportable"], 2),
                  "email": p.get("email", ""), "w9": w9}
         if (p.get("form_1099_sent") or {}).get(str(year)):
@@ -706,9 +1061,8 @@ async def send_w9_request(db, p: dict) -> bool:
     if lang == "es":
         if sends == 0:
             subject = "Acción requerida: completa tu W-9 (2 minutos) — Ross House Rentals"
-            lead = (f"<p>Hola {name},</p><p>Este año te hemos pagado <b>$600 o más</b> por tus "
-                    "servicios, así que el IRS nos exige tener tu <b>formulario W-9</b> en archivo "
-                    "para emitirte el 1099-NEC.</p>")
+            lead = (f"<p>Hola {name},</p><p>Antes de continuar recibiendo trabajos necesitamos "
+                    "tener tu <b>formulario W-9</b> completo para los reportes fiscales aplicables.</p>")
         elif sends == 1:
             subject = "Recordatorio: aún falta tu W-9 (2 minutos) — Ross House Rentals"
             lead = (f"<p>Hola {name},</p><p>Te escribimos hace unos días pero aún <b>no hemos "
@@ -731,9 +1085,8 @@ async def send_w9_request(db, p: dict) -> bool:
     else:
         if sends == 0:
             subject = "Action required: complete your W-9 (2 minutes) — Ross House Rentals"
-            lead = (f"<p>Hi {name},</p><p>We've paid you <b>$600 or more</b> for your services this "
-                    "year, so the IRS requires us to have your <b>Form W-9</b> on file to issue "
-                    "your 1099-NEC.</p>")
+            lead = (f"<p>Hi {name},</p><p>Before you continue receiving jobs, we need a completed "
+                    "<b>Form W-9</b> on file for applicable tax reporting.</p>")
         elif sends == 1:
             subject = "Reminder: we still need your W-9 (2 minutes) — Ross House Rentals"
             lead = (f"<p>Hi {name},</p><p>We reached out a few days ago but <b>haven't received "
@@ -884,43 +1237,20 @@ async def public_w9_submit(token: str, request: Request):
     if not p:
         raise HTTPException(status_code=404, detail="Enlace no válido")
     data = await request.json()
-    legal_name = str(data.get("legal_name", "")).strip()
-    tin = str(data.get("tin", "")).replace("-", "").replace(" ", "")
-    tin_type = data.get("tin_type", "ssn")
-    address = str(data.get("address", "")).strip()
-    city = str(data.get("city", "")).strip()
-    state = str(data.get("state", "")).strip().upper()[:2]
-    zipc = str(data.get("zip", "")).strip()
-    if not legal_name:
-        raise HTTPException(status_code=422, detail="Nombre legal requerido")
-    if not (tin.isdigit() and len(tin) == 9):
-        raise HTTPException(status_code=422, detail="El SSN/EIN debe tener 9 dígitos")
-    if not (address and city and state and zipc):
-        raise HTTPException(status_code=422, detail="Dirección completa requerida")
-    if not data.get("certified"):
-        raise HTTPException(status_code=422, detail="Debes certificar la información")
-    w9 = {
-        "legal_name": legal_name,
-        "business_name": str(data.get("business_name", "")).strip(),
-        "tax_classification": str(data.get("tax_classification", "individual")).strip(),
-        "tin_type": tin_type if tin_type in ("ssn", "ein") else "ssn",
-        "tin": encrypt_field(tin),  # SSN/EIN encrypted at rest
-        "address": address, "city": city, "state": state, "zip": zipc,
-        "signature": str(data.get("signature", legal_name)).strip()[:80],
-        "signed_at": datetime.utcnow(),
-        "source": "digital_form",
-        "updated_at": datetime.utcnow(),
-    }
+    w9 = build_w9_submission(data, request, source="digital_link")
+    await archive_w9_document(db, str(p["_id"]), p, w9)
     await db.service_providers.update_one(
         {"_id": p["_id"]},
-        {"$set": {"w9": w9, "w9_request.completed_at": datetime.utcnow()}})
+        {"$set": {"w9": w9, "w9_request.completed_at": datetime.utcnow(),
+                  "onboarding.w9_complete": True, "onboarding.updated_at": datetime.utcnow()}})
+    await record_w9_audit(db, str(p["_id"]), "public_w9_submitted", w9, request)
     # Avisar al admin
     try:
         await _send_admin_email(
             db, f"✅ W-9 recibido: {p.get('name','')}",
             f"<div style='font-family:system-ui'><p><b>{p.get('name','')}</b> completó su W-9 digital.</p>"
-            f"<p>Nombre legal: <b>{legal_name}</b><br/>TIN: ***-**-{tin[-4:]} ({w9['tin_type'].upper()})<br/>"
-            f"Dirección: {address}, {city}, {state} {zipc}</p>"
+            f"<p>Nombre legal: <b>{w9['legal_name']}</b><br/>TIN: {_w9_masked(w9)} ({w9['tin_type'].upper()})<br/>"
+            f"Dirección: {w9['address']}, {w9['city']}, {w9['state']} {w9['zip']}</p>"
             f"<p>Ya puedes generar su 1099-NEC desde el panel.</p></div>")
     except Exception:
         pass

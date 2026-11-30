@@ -2,17 +2,22 @@ name: Security Hardening
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, staging]
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: security-hardening-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   security-hardening:
     name: Auth, vault, feature switches, PII and tenant-selection compliance
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,11 +25,27 @@ jobs:
           python-version: '3.11'
       - name: Install backend dependencies
         run: |
-          grep -v -e emergentintegrations -e extra-index-url requirements.txt > /tmp/requirements-ci.txt
-          python -m pip install --disable-pip-version-check -r /tmp/requirements-ci.txt pytest pytest-asyncio pip-audit
+          python -m pip install --disable-pip-version-check -r requirements.txt pytest pytest-asyncio
       - name: Run regression tests
         env:
           PYTHONPATH: .
-        run: python -m pytest -q tests/test_security_hardening_2026_11.py tests/test_tenant_login_integrity.py tests/test_tenant_inspections.py tests/test_admin_cookie_session.py
-      - name: Audit dependencies for known vulnerabilities
-        run: pip-audit -r /tmp/requirements-ci.txt
+        run: >-
+          python -m pytest -q
+          tests/test_security_hardening_2026_11.py
+          tests/test_tenant_login_integrity.py
+          tests/test_tenant_inspections.py
+          tests/test_admin_cookie_session.py
+          tests/test_security_hardening.py
+
+  python-dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Audit locked Python dependencies
+        run: |
+          python -m pip install --disable-pip-version-check pip-audit
+          pip-audit -r requirements.txt

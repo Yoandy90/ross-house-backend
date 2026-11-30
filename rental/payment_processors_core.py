@@ -33,6 +33,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 
 import httpx
+from bson import ObjectId
 from fastapi import APIRouter, HTTPException, Request
 
 from .shared import get_db, auth_admin, auth_tenant_flex
@@ -41,6 +42,34 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 PROCESSORS = ("stripe", "square", "clover", "bofa", "helcim")
+
+# Provider modules advertise capabilities independently from Core accounting.
+# Routing is stored in rental_config and can later be scoped by organization_id
+# without changing invoice/payment records.
+PROVIDER_REGISTRY = {
+    "stripe": {
+        "label": "Stripe",
+        "capabilities": ["card_checkout", "saved_card", "autopay", "hosted_checkout", "refunds", "webhooks", "transaction_lookup"],
+    },
+    "square": {
+        "label": "Square",
+        "capabilities": ["card_checkout", "hosted_checkout", "cash_app_pay", "apple_pay", "google_pay", "refunds", "webhooks", "transaction_lookup"],
+    },
+    "clover": {
+        "label": "Clover",
+        "capabilities": ["card_checkout", "hosted_checkout", "refunds", "webhooks", "transaction_lookup"],
+    },
+    "bofa": {
+        "label": "Bank of America",
+        "capabilities": ["card_checkout", "hosted_checkout", "refunds", "webhooks", "transaction_lookup"],
+    },
+    "helcim": {
+        "label": "Helcim",
+        "capabilities": ["card_checkout", "ach_checkout", "saved_card", "saved_ach", "autopay", "hosted_checkout", "refunds", "webhooks", "transaction_lookup"],
+    },
+}
+CAPABILITIES = tuple(sorted({cap for meta in PROVIDER_REGISTRY.values() for cap in meta["capabilities"]}))
+
 # Ross House conserva la configuración histórica de Stripe, pero Helcim es el
 # único procesador aprobado actualmente. Este bloqueo evita reactivaciones
 # accidentales desde cualquier cliente administrativo o llamada directa.
@@ -99,6 +128,42 @@ REQUIRED_TO_ACTIVATE = {
 }
 # 3D Secure por defecto ACTIVO (obligatorio) — responsabilidad de fraude al banco emisor
 DEFAULT_3DS = {"stripe": True, "square": True}
+_SECRET_PREFIX = "enc:v1:"
+
+
+def _decode_secret_value(value: str) -> str:
+    raw = str(value or "")
+    if not raw:
+        return ""
+    if not raw.startswith(_SECRET_PREFIX):
+        # Legacy plaintext remains readable so deployment is backwards compatible.
+        return raw
+    from .vault_router import decrypt as vault_decrypt
+    clear = vault_decrypt(raw[len(_SECRET_PREFIX):])
+    if not clear:
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo descifrar una credencial del procesador de pago.",
+        )
+    return clear
+
+
+def _encode_secret_value(value: str) -> str:
+    raw = str(value or "")
+    if not raw:
+        return ""
+    if raw.startswith(_SECRET_PREFIX):
+        return raw
+    from .vault_router import encrypt as vault_encrypt
+    return _SECRET_PREFIX + vault_encrypt(raw)
+
+
+def _encrypted_credentials(processor: str, creds: dict) -> dict:
+    stored = dict(creds)
+    for field in SECRET_FIELDS[processor]:
+        if stored.get(field):
+            stored[field] = _encode_secret_value(stored[field])
+    return stored
 
 
 def _mask(value: str) -> str:
@@ -111,6 +176,10 @@ def _mask(value: str) -> str:
 
 
 def _public_base_url() -> str:
+    payment_url = (os.environ.get("PAYMENTS_PUBLIC_BASE_URL") or "").strip()
+    if payment_url:
+        return payment_url.rstrip("/")
+
     explicit_url = (os.environ.get("PUBLIC_API_URL") or "").strip()
     if explicit_url:
         return explicit_url.rstrip("/")
@@ -165,6 +234,7 @@ async def _get_doc() -> dict:
     doc = await get_db().rental_config.find_one({"type": "payment_processors"}) or {}
     doc.setdefault("active_processor", "helcim")
     doc.setdefault("processors", {})
+    doc.setdefault("capability_routing", {})
     doc.setdefault("three_ds", dict(DEFAULT_3DS))
     for k, v in DEFAULT_3DS.items():
         doc["three_ds"].setdefault(k, v)
@@ -181,6 +251,12 @@ async def _get_doc() -> dict:
             for f, val in flat.items():
                 cfg["credentials"][env].setdefault(f, val)
         cfg.setdefault("environment", "production" if p == "stripe" else "sandbox")
+        cfg.setdefault("enabled", p == doc.get("active_processor", "helcim"))
+        for env_name in ENVS:
+            env_creds = cfg["credentials"].setdefault(env_name, {})
+            for field in SECRET_FIELDS[p]:
+                if field in env_creds:
+                    env_creds[field] = _decode_secret_value(env_creds.get(field))
     # Stripe production: hereda claves del config legacy (type=company) si faltan
     sp = doc["processors"]["stripe"]["credentials"]["production"]
     if not sp.get("secret_key"):
@@ -200,11 +276,44 @@ def _active_creds(cfg: dict) -> dict:
     return cfg.get("credentials", {}).get(env, {})
 
 
+def _missing_required_credentials(name: str, cfg: dict) -> list[str]:
+    creds = _active_creds(cfg)
+    return [field for field in REQUIRED_TO_ACTIVATE[name] if not creds.get(field)]
+
+
 async def get_active_processor() -> tuple[str, dict]:
-    """Helper para otros routers: (nombre, credenciales del entorno activo + environment)."""
+    """Legacy/global default processor helper kept for backward compatibility."""
     doc = await _get_doc()
     name = doc.get("active_processor", "helcim")
     cfg = doc["processors"].get(name, {})
+    creds = dict(_active_creds(cfg))
+    creds["environment"] = cfg.get("environment", "sandbox")
+    return name, creds
+
+
+async def get_processor_for_capability(capability: str) -> tuple[str, dict]:
+    """Resolve one enabled provider for a payment capability.
+
+    Capability routing is optional. When no explicit route exists we preserve
+    the legacy active_processor behavior, so existing Ross House flows do not
+    change during migration.
+    """
+    if capability not in CAPABILITIES:
+        raise HTTPException(status_code=400, detail="Capacidad de pago desconocida")
+    doc = await _get_doc()
+    routed = str(doc.get("capability_routing", {}).get(capability) or "").strip()
+    name = routed or doc.get("active_processor", "helcim")
+    if name not in PROCESSORS or capability not in PROVIDER_REGISTRY[name]["capabilities"]:
+        raise HTTPException(status_code=409, detail=f"No hay proveedor válido para {capability}")
+    cfg = doc["processors"].get(name, {})
+    if not cfg.get("enabled", False):
+        raise HTTPException(status_code=409, detail=f"{PROVIDER_REGISTRY[name]['label']} está desactivado")
+    missing = _missing_required_credentials(name, cfg)
+    if missing:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{PROVIDER_REGISTRY[name]['label']} no está configurado en su entorno activo",
+        )
     creds = dict(_active_creds(cfg))
     creds["environment"] = cfg.get("environment", "sandbox")
     return name, creds
@@ -217,12 +326,17 @@ async def get_three_ds_settings() -> dict:
 
 def _masked_view(doc: dict) -> dict:
     out = {"active_processor": doc.get("active_processor", "helcim"),
+           "capability_routing": doc.get("capability_routing", {}),
+           "provider_registry": PROVIDER_REGISTRY,
+           "capabilities": list(CAPABILITIES),
            "three_ds": doc.get("three_ds", dict(DEFAULT_3DS)), "processors": {}}
     base = _public_base_url()
     for p in PROCESSORS:
         cfg = doc["processors"].get(p, {})
         env = cfg.get("environment", "sandbox")
-        view: dict = {"environment": env, "credentials": {}}
+        view: dict = {"environment": env, "enabled": bool(cfg.get("enabled", False)),
+                      "activation_blocked": p in BLOCKED_PROCESSOR_ACTIVATIONS,
+                      "capabilities": PROVIDER_REGISTRY[p]["capabilities"], "credentials": {}}
         for e in ENVS:
             creds = cfg.get("credentials", {}).get(e, {})
             cv = {}
@@ -255,6 +369,52 @@ async def list_processors(request: Request):
     await auth_admin(request)
     doc = await _get_doc()
     return {"success": True, **_masked_view(doc)}
+
+
+@router.post("/admin/payment-processors/migrate-secrets")
+async def migrate_processor_secrets(request: Request):
+    """One-time/idempotent migration of legacy plaintext provider secrets."""
+    admin = await auth_admin(request)
+    db = get_db()
+    raw = await db.rental_config.find_one({"type": "payment_processors"}) or {}
+    processors = raw.get("processors") or {}
+    updates = {}
+    migrated = 0
+
+    for name in PROCESSORS:
+        cfg = processors.get(name) or {}
+        credentials = cfg.get("credentials") or {}
+        for env_name in ENVS:
+            env_creds = credentials.get(env_name) or {}
+            for field in SECRET_FIELDS[name]:
+                value = str(env_creds.get(field) or "")
+                if not value or value.startswith(_SECRET_PREFIX):
+                    continue
+                updates[f"processors.{name}.credentials.{env_name}.{field}"] = _encode_secret_value(value)
+                migrated += 1
+
+    if updates:
+        updates["updated_at"] = datetime.now(timezone.utc)
+        await db.rental_config.update_one(
+            {"type": "payment_processors"},
+            {"$set": updates},
+            upsert=False,
+        )
+
+    from rental.security import audit_log
+    await audit_log(
+        admin_user_id=admin.get("_id", admin.get("id", "")),
+        action="processor_secrets_migrated",
+        resource_type="payment_config",
+        resource_id="payment_processors",
+        request=request,
+        metadata={"migrated_fields": migrated},
+    )
+    return {
+        "success": True,
+        "migrated_fields": migrated,
+        "already_encrypted": migrated == 0,
+    }
 
 
 @router.get("/admin/payment-processors/fee-comparison")
@@ -367,9 +527,10 @@ async def save_processor(name: str, request: Request):
         else:
             creds[field] = val
 
+    stored_creds = _encrypted_credentials(name, creds)
     await get_db().rental_config.update_one(
         {"type": "payment_processors"},
-        {"$set": {f"processors.{name}.credentials.{target_env}": creds,
+        {"$set": {f"processors.{name}.credentials.{target_env}": stored_creds,
                   f"processors.{name}.environment": cfg.get("environment", target_env),
                   "updated_at": datetime.now(timezone.utc)}},
         upsert=True,
@@ -390,6 +551,96 @@ async def save_processor(name: str, request: Request):
     return {"success": True,
             "message": f"Credenciales de {name.title()} ({target_env}) guardadas",
             **_masked_view(fresh)}
+
+
+@router.post("/admin/payment-processors/{name}/enabled")
+async def set_processor_enabled(name: str, request: Request):
+    """Enable/disable a provider module without deleting credentials or history."""
+    admin = await auth_admin(request)
+    if name not in PROCESSORS:
+        raise HTTPException(status_code=404, detail="Procesador desconocido")
+    data = await request.json()
+    enabled = bool(data.get("enabled", False))
+    doc = await _get_doc()
+    if not enabled:
+        if doc.get("active_processor") == name:
+            raise HTTPException(
+                status_code=409,
+                detail="Selecciona otro procesador principal antes de desactivar este módulo",
+            )
+        routed = [cap for cap, provider in doc.get("capability_routing", {}).items() if provider == name]
+        if routed:
+            raise HTTPException(
+                status_code=409,
+                detail="No puedes desactivar este proveedor mientras tenga capacidades asignadas: " + ", ".join(routed),
+            )
+    elif name in BLOCKED_PROCESSOR_ACTIVATIONS:
+        raise HTTPException(status_code=409, detail=f"{name.title()} está deshabilitado para esta organización")
+    elif _missing_required_credentials(name, doc["processors"].get(name, {})):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Configura primero las credenciales del entorno activo de {name.title()}",
+        )
+
+    await get_db().rental_config.update_one(
+        {"type": "payment_processors"},
+        {"$set": {f"processors.{name}.enabled": enabled,
+                  "updated_at": datetime.now(timezone.utc)}},
+        upsert=True,
+    )
+    from rental.security import audit_log
+    await audit_log(admin_user_id=admin.get("_id", admin.get("id", "")),
+                    action="processor_module_enabled" if enabled else "processor_module_disabled",
+                    resource_type="payment_config", resource_id=name, request=request)
+    fresh = await _get_doc()
+    return {"success": True, "message": f"{name.title()} {'activado' if enabled else 'desactivado'} como módulo",
+            **_masked_view(fresh)}
+
+
+@router.put("/admin/payment-processors/capability-routing")
+async def set_capability_routing(request: Request):
+    """Assign preferred enabled provider per payment capability."""
+    admin = await auth_admin(request)
+    data = await request.json()
+    routing = data.get("routing")
+    if not isinstance(routing, dict):
+        raise HTTPException(status_code=400, detail="routing debe ser un objeto")
+    doc = await _get_doc()
+    normalized = dict(doc.get("capability_routing", {}))
+    for capability, provider in routing.items():
+        capability = str(capability)
+        provider = str(provider or "")
+        if capability not in CAPABILITIES:
+            raise HTTPException(status_code=400, detail=f"Capacidad desconocida: {capability}")
+        if not provider:
+            normalized.pop(capability, None)
+            continue
+        if provider not in PROCESSORS:
+            raise HTTPException(status_code=400, detail=f"Proveedor desconocido: {provider}")
+        if capability not in PROVIDER_REGISTRY[provider]["capabilities"]:
+            raise HTTPException(status_code=400, detail=f"{provider.title()} no soporta {capability}")
+        provider_cfg = doc["processors"].get(provider, {})
+        if not provider_cfg.get("enabled", False):
+            raise HTTPException(status_code=409, detail=f"{provider.title()} debe estar activado primero")
+        if _missing_required_credentials(provider, provider_cfg):
+            raise HTTPException(
+                status_code=409,
+                detail=f"{provider.title()} no está configurado en su entorno activo",
+            )
+
+    await get_db().rental_config.update_one(
+        {"type": "payment_processors"},
+        {"$set": {"capability_routing": normalized,
+                  "updated_at": datetime.now(timezone.utc),
+                  "capability_routing_updated_by": admin.get("email", "")}},
+        upsert=True,
+    )
+    from rental.security import audit_log
+    await audit_log(admin_user_id=admin.get("_id", admin.get("id", "")),
+                    action="processor_capability_routing_updated",
+                    resource_type="payment_config", resource_id="capability_routing", request=request)
+    fresh = await _get_doc()
+    return {"success": True, "message": "Ruteo de capacidades actualizado", **_masked_view(fresh)}
 
 
 @router.post("/admin/payment-processors/{name}/environment")
@@ -485,6 +736,7 @@ async def activate_processor(name: str, request: Request):
     await get_db().rental_config.update_one(
         {"type": "payment_processors"},
         {"$set": {"active_processor": name,
+                  f"processors.{name}.enabled": True,
                   "activated_at": datetime.now(timezone.utc),
                   "activated_by": admin.get("email", "")}},
         upsert=True,
@@ -789,9 +1041,70 @@ def _square_webhook_can_complete(payment: dict, verified: bool) -> bool:
 
 async def _mark_checkout_completed(payment: dict) -> dict:
     """Marca un rental_payment de checkout como completado y genera recibo."""
+    if payment.get("status") == "completed" and payment.get("receipt_number"):
+        return {"receipt_number": payment["receipt_number"]}
     now = datetime.now(timezone.utc)
     prefix = _receipt_prefix(payment.get("checkout_processor", ""))
     receipt_number = f"{prefix}-{now.strftime('%Y%m%d')}-{str(payment.get('tenant_id', ''))[-4:]}"
+    allocations = payment.get("invoice_allocations") or []
+    if allocations:
+        db = get_db()
+        for allocation in allocations:
+            invoice_id = str(allocation.get("invoice_id") or "")
+            ids = [invoice_id]
+            if ObjectId.is_valid(invoice_id):
+                ids.append(ObjectId(invoice_id))
+            invoice = await db.rental_payments.find_one({"_id": {"$in": ids}})
+            if not invoice:
+                await db.rental_payments.update_one(
+                    {"_id": payment["_id"]}, {"$set": {
+                        "status": "settlement_review_required", "updated_at": now,
+                    }},
+                )
+                raise RuntimeError("No se encontró una factura asignada al cobro")
+            if invoice.get("status") in ("paid", "completed"):
+                continue
+            attempt = invoice.get("charge_attempt") or {}
+            if (attempt.get("id") != allocation.get("attempt_id") or
+                    invoice.get("status") not in ("pending", "late", "partial")):
+                await db.rental_payments.update_one(
+                    {"_id": payment["_id"]}, {"$set": {
+                        "status": "settlement_review_required", "updated_at": now,
+                    }},
+                )
+                raise RuntimeError("La asignación de renta cambió; requiere conciliación")
+            from .rent_charge_policy import invoice_balance
+            balance = invoice_balance(invoice)
+            if round(float(allocation.get("amount") or 0), 2) != balance["outstanding"]:
+                await db.rental_payments.update_one(
+                    {"_id": payment["_id"]}, {"$set": {
+                        "status": "settlement_review_required", "updated_at": now,
+                    }},
+                )
+                raise RuntimeError("El saldo cambió durante el cobro; requiere conciliación")
+            period_receipt = f"{receipt_number}-{str(allocation.get('period') or '').replace('-', '')}"
+            result = await db.rental_payments.update_one(
+                {"_id": invoice["_id"], "status": {"$in": ["pending", "late", "partial"]},
+                 "charge_attempt.id": allocation.get("attempt_id"),
+                 **{key: invoice[key] if key in invoice else {"$exists": False}
+                    for key in ("amount", "late_fee", "total_due", "total_paid")}},
+                {"$set": {
+                    "status": "completed", "paid": True,
+                    "total_paid": balance["total_due"],
+                    "payment_method": payment.get("payment_method", ""),
+                    "checkout_payment_id": str(payment["_id"]),
+                    "receipt_number": period_receipt, "payment_date": now.isoformat(),
+                    "charge_attempt.status": "settled", "charge_attempt.settled_at": now,
+                    "updated_at": now,
+                }},
+            )
+            if result.modified_count != 1:
+                await db.rental_payments.update_one(
+                    {"_id": payment["_id"]}, {"$set": {
+                        "status": "settlement_review_required", "updated_at": now,
+                    }},
+                )
+                raise RuntimeError("No se pudo liquidar una factura asignada")
     await get_db().rental_payments.update_one(
         {"_id": payment["_id"], "status": {"$ne": "completed"}},
         {"$set": {
@@ -1201,15 +1514,34 @@ async def bofa_webhook(request: Request):
 
 _HELCIM_BRIDGE_TEMPLATE = """<!DOCTYPE html>
 <html lang="es"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pago seguro</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#09090b">
+<title>Pago seguro | Ross House Rentals</title>
 <script src="https://secure.helcim.app/helcim-pay/services/start.js"></script>
-<style>body{font-family:-apple-system,Segoe UI,Roboto,sans-serif;display:flex;align-items:center;
-justify-content:center;height:100vh;margin:0;background:#f6f7f9;color:#1f2937}
-.box{text-align:center;padding:20px}.spin{width:42px;height:42px;border:4px solid #e5e7eb;
-border-top-color:#0ea5e9;border-radius:50%;margin:0 auto 16px;animation:s 1s linear infinite}
-@keyframes s{to{transform:rotate(360deg)}}</style></head>
-<body><div class="box"><div class="spin" id="spin"></div><p id="state">Abriendo pago seguro…</p></div>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;min-height:100vh;
+margin:0;background:radial-gradient(circle at 50% -10%,#3b101b 0,#160a0e 38%,#09090b 72%);
+color:#f8fafc;display:flex;align-items:flex-start;justify-content:center}
+.brand{width:min(100%,560px);padding:calc(env(safe-area-inset-top) + 38px) 24px 40px;text-align:center}
+.mark{width:62px;height:62px;margin:0 auto 16px;border-radius:19px;display:grid;place-items:center;
+background:linear-gradient(145deg,#ef1643,#9f0b2d);box-shadow:0 16px 45px rgba(225,15,58,.32);
+font-size:29px;font-weight:900;letter-spacing:-2px}
+.name{font-size:15px;font-weight:800;letter-spacing:.18em;text-transform:uppercase}
+.secure{margin-top:12px;color:#a7adb9;font-size:14px;line-height:1.5}
+.state{display:inline-flex;align-items:center;gap:9px;margin-top:22px;padding:10px 15px;border:1px solid rgba(255,255,255,.1);
+border-radius:999px;background:rgba(255,255,255,.05);color:#d6dae2;font-size:13px}
+.dot{width:8px;height:8px;border-radius:50%;background:#18c891;box-shadow:0 0 15px rgba(24,200,145,.8)}
+.note{margin-top:18px;color:#777f8f;font-size:11px;letter-spacing:.04em}
+</style></head>
+<body><main class="brand" aria-live="polite">
+  <div class="mark" aria-hidden="true">R</div>
+  <div class="name">Ross House Rentals</div>
+  <div class="secure">Pago seguro protegido por Helcim<br><span lang="en">Secure payment protected by Helcim</span></div>
+  <div class="state"><span class="dot"></span><span id="state">Abriendo formulario seguro…</span></div>
+  <div class="note">Nunca almacenamos el número completo de tu tarjeta o cuenta bancaria.</div>
+</main>
 <script>
 var checkoutToken = __TOKEN__;
 var redirectUrl = __REDIRECT__;
@@ -1217,7 +1549,7 @@ var state = document.getElementById('state');
 window.addEventListener('message', function(ev) {
   if (!ev.data || ev.data.eventName !== 'helcim-pay-js-' + checkoutToken) return;
   if (ev.data.eventStatus === 'SUCCESS') {
-    state.textContent = 'Confirmando pago…';
+    state.textContent = 'Confirmando de forma segura…';
     var raw = typeof ev.data.eventMessage === 'string'
       ? ev.data.eventMessage : JSON.stringify(ev.data.eventMessage);
     fetch('/api/public/helcim-complete', {
@@ -1225,18 +1557,16 @@ window.addEventListener('message', function(ev) {
       body: JSON.stringify({checkout_token: checkoutToken, raw_data_response: raw})
     }).then(function(r){return r.json();}).then(function(res){
       state.textContent = res.status === 'paid'
-        ? '✅ ¡Pago exitoso! Puedes volver a la app.'
+        ? '✅ ¡Pago exitoso! Regresando a la app…'
         : (res.status === 'verified'
-           ? '💾 ¡Método de pago guardado! Vuelve a la app.'
+           ? '✅ Método guardado. Regresando a la app…'
            : (res.status === 'ach_pending'
-           ? '🏦 Pago bancario iniciado — se confirmará en 1-3 días hábiles.'
+           ? '🏦 Pago bancario iniciado; se confirmará al liquidarse.'
            : '⚠️ No se pudo confirmar el pago.'));
-      document.getElementById('spin').style.display = 'none';
-      if (redirectUrl) setTimeout(function(){ window.location.replace(redirectUrl); }, 2500);
+      if (redirectUrl) setTimeout(function(){ window.location.replace(redirectUrl); }, 1800);
     }).catch(function(){ state.textContent = '⚠️ Error confirmando el pago.'; });
   } else if (ev.data.eventStatus === 'ABORTED') {
-    state.textContent = 'Pago cancelado o rechazado. Puedes volver a la app e intentar de nuevo.';
-    document.getElementById('spin').style.display = 'none';
+    state.textContent = 'Pago cancelado o rechazado. Puedes volver a la app.';
   }
 });
 appendHelcimPayIframe(checkoutToken, true);
@@ -1256,6 +1586,28 @@ async def helcim_checkout_page(session_id: str):
     return HTMLResponse(page)
 
 
+def _parse_helcim_response(raw):
+    """Return the signed transaction from current and legacy HelcimPay envelopes."""
+    outer = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(outer, dict):
+        raise ValueError("Helcim response is not an object")
+
+    # Helcim currently emits {"data": transaction, "hash": "..."}. Older
+    # bridge responses wrapped that object once more under "data". Accept both
+    # signed shapes without weakening the hash validation performed below.
+    envelope = outer
+    if not (isinstance(envelope.get("data"), dict) and envelope.get("hash")):
+        nested = outer.get("data")
+        if isinstance(nested, dict):
+            envelope = nested
+
+    tx = envelope.get("data")
+    supplied_hash = envelope.get("hash")
+    if not isinstance(tx, dict) or not isinstance(supplied_hash, str) or not supplied_hash:
+        raise ValueError("Helcim response is missing signed data")
+    return tx, supplied_hash
+
+
 @router.post("/public/helcim-complete")
 async def helcim_complete(request: Request):
     """Valida la respuesta de HelcimPay con el hash (secretToken) y completa el pago."""
@@ -1271,11 +1623,8 @@ async def helcim_complete(request: Request):
 
     raw = body.get("raw_data_response") or ""
     try:
-        outer = json.loads(raw) if isinstance(raw, str) else raw
-        envelope = outer.get("data", outer)
-        tx = envelope["data"]
-        supplied_hash = envelope["hash"]
-    except (TypeError, ValueError, KeyError):
+        tx, supplied_hash = _parse_helcim_response(raw)
+    except (TypeError, ValueError, json.JSONDecodeError):
         raise HTTPException(status_code=400, detail="Respuesta de Helcim malformada")
 
     canonical = json.dumps(tx, separators=(",", ":"), ensure_ascii=True)
@@ -1285,21 +1634,60 @@ async def helcim_complete(request: Request):
 
     # Sesión de VERIFICACIÓN (guardar método de pago, sin cobro)
     if ses.get("purpose") == "verify":
-        card_token = tx.get("cardToken") or (tx.get("cardData") or {}).get("cardToken", "")
-        if str(tx.get("status", "")).upper() not in ("APPROVED", "APPROVAL") or not card_token:
-            return {"status": "failed"}
-        masked = str(tx.get("cardNumber") or "")
-        await get_db().helcim_saved_methods.insert_one({
-            "tenant_id": ses.get("tenant_id", ""),
-            "card_token": card_token,
-            "customer_code": str(tx.get("customerCode") or ""),
-            "brand": tx.get("cardType") or "Tarjeta",
-            "last4": masked[-4:] if masked else "",
-            "type": "card",
-            "created_at": datetime.now(timezone.utc)})
+        from .helcim_vault_router import (
+            encrypt_provider_token, provider_token_fingerprint, resolve_ach_vault_ids)
+        method_type = str(ses.get("method_type") or "card")
+        now = datetime.now(timezone.utc)
+        customer_code = str(tx.get("customerCode") or "")
+        if method_type == "ach":
+            bank_token = tx.get("bankToken") or (tx.get("bankData") or {}).get("bankToken", "")
+            masked = str(tx.get("bankAccountNumber") or "")
+            accepted = bool(bank_token) and (
+                str(tx.get("status", "")).upper() in ("APPROVED", "APPROVAL") or
+                str(tx.get("statusAuth", "")).upper() == "PENDING" or
+                str(tx.get("statusClearing", "")).upper() == "OPENED")
+            if not accepted:
+                await get_db().helcim_checkout_sessions.update_one(
+                    {"_id": ses["_id"]}, {"$set": {"status": "failed", "updated_at": now}})
+                return {"status": "failed"}
+            cfg = _active_creds((await _get_doc())["processors"].get("helcim", {}))
+            customer_id, bank_account_id = await resolve_ach_vault_ids(
+                cfg.get("api_token", ""), customer_code, bank_token, masked[-4:])
+            method = {
+                "tenant_id": ses.get("tenant_id", ""),
+                "bank_token": encrypt_provider_token(bank_token),
+                "token_fingerprint": provider_token_fingerprint(bank_token),
+                "customer_code": customer_code,
+                "customer_id": customer_id,
+                "bank_account_id": bank_account_id,
+                "brand": tx.get("bankName") or "Cuenta bancaria",
+                "last4": masked[-4:] if masked else "",
+                "type": "ach",
+                "ready_for_payments": bool(customer_id and bank_account_id),
+                "created_at": now,
+            }
+        else:
+            card_token = tx.get("cardToken") or (tx.get("cardData") or {}).get("cardToken", "")
+            if str(tx.get("status", "")).upper() not in ("APPROVED", "APPROVAL") or not card_token:
+                await get_db().helcim_checkout_sessions.update_one(
+                    {"_id": ses["_id"]}, {"$set": {"status": "failed", "updated_at": now}})
+                return {"status": "failed"}
+            masked = str(tx.get("cardNumber") or "")
+            method = {
+                "tenant_id": ses.get("tenant_id", ""),
+                "card_token": encrypt_provider_token(card_token),
+                "token_fingerprint": provider_token_fingerprint(card_token),
+                "customer_code": customer_code,
+                "brand": tx.get("cardType") or "Tarjeta",
+                "last4": masked[-4:] if masked else "",
+                "type": "card",
+                "ready_for_payments": True,
+                "created_at": now,
+            }
+        await get_db().helcim_saved_methods.insert_one(method)
         await get_db().helcim_checkout_sessions.update_one(
             {"_id": ses["_id"]}, {"$set": {"status": "verified",
-                                           "updated_at": datetime.now(timezone.utc)}})
+                                           "updated_at": now}})
         logger.info("💾 Método Helcim guardado para tenant %s (••••%s)",
                     ses.get("tenant_id"), masked[-4:] if masked else "?")
         return {"status": "verified"}

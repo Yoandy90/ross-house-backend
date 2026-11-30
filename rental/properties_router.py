@@ -54,6 +54,21 @@ async def public_serve_property_file(path: str):
     allowed_prefixes = ("properties/", "checklists/", "tenants/", "profile-photos/")
     if not path.startswith(allowed_prefixes):
         raise HTTPException(status_code=403, detail="Acceso denegado")
+    # Resolve only an exact non-deleted property photo stored by the fallback.
+    if path.startswith("properties/"):
+        stored = await get_db().property_photos.find_one({
+            "storage_path": "ross-rentals/" + path,
+            "storage_type": "mongodb", "is_deleted": {"$ne": True},
+        })
+        if stored and stored.get("base64_data"):
+            try:
+                mime = stored.get("content_type", "image/jpeg")
+                if mime not in ("image/jpeg", "image/png", "image/webp"):
+                    raise ValueError("Invalid photo type")
+                raw = base64.b64decode(stored["base64_data"].split(",", 1)[-1], validate=True)
+                return Response(raw, media_type=mime, headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"})
+            except (ValueError, TypeError):
+                raise HTTPException(status_code=404, detail="Foto no encontrada")
     try:
         from rental_storage_service import get_object, set_emergent_key, APP_NAME
         # Load key from DB if not in env
@@ -1007,25 +1022,12 @@ async def public_marketplace_listings(
     }
 
 
+from rental.property_inquiries import router as inquiry_router, Create as InquiryCreate, create_inquiry, admin_list as list_property_inquiries
+router.include_router(inquiry_router)
+
 @router.post('/public/property-inquiry')
-async def property_inquiry(request: Request):
-    """Public: Send an inquiry about a property (apply/contact)"""
-    data = await request.json()
-    inquiry = {
-        "property_id": data.get("property_id", ""),
-        "property_type": data.get("property_type", ""),  # ross_house or marketplace
-        "name": data.get("name", ""),
-        "email": data.get("email", ""),
-        "phone": data.get("phone", ""),
-        "message": data.get("message", ""),
-        "inquiry_type": data.get("inquiry_type", "contact"),  # contact, apply, visit
-        "status": "new",
-        "created_at": datetime.utcnow(),
-    }
-    result = await get_db().property_inquiries.insert_one(inquiry)
-    return {"success": True, "inquiry_id": str(result.inserted_id), "message": "Consulta enviada exitosamente"}
-
-
+async def property_inquiry(request: Request, data: InquiryCreate):
+    return await create_inquiry(request, data)
 
 
 # ── Admin: Marketplace Management ──
@@ -1722,13 +1724,7 @@ async def admin_approve_landlord_kyc(landlord_id: str, request: Request):
 
 @router.get('/admin/property-inquiries')
 async def admin_list_inquiries(request: Request):
-    """Admin: List all property inquiries"""
-    await auth_admin(request)
-    cursor = get_db().property_inquiries.find().sort("created_at", -1).limit(100)
-    inquiries = []
-    async for i in cursor:
-        inquiries.append(serialize(i))
-    return {"success": True, "inquiries": inquiries, "count": len(inquiries)}
+    return await list_property_inquiries(request)
 
 
 @router.get('/admin/marketplace-stats')

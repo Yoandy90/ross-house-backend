@@ -1,4 +1,3 @@
---extra-index-url https://d33sy5i8bnduwe.cloudfront.net/simple/
 # Ross House Rentals - Backend Dependencies
 # FastAPI 0.137+ nests included routers (_IncludedRouter); the route-precedence
 # security tests (secure handler registered before historical one) rely on the
@@ -15,15 +14,21 @@ stripe==13.0.1
 twilio==9.8.4
 sendgrid==6.12.5
 reportlab==4.2.5
-httpx==0.27.0
-requests==2.33.1
+pypdf==6.21.4
+httpx==0.28.1
+requests==2.34.2
 # Keep chardet pinned to avoid incompatible transitive upgrades.
 chardet==5.2.0
 openpyxl==3.1.2
-pydantic==2.10.6
+pydantic==2.12.5
 python-multipart==0.0.34
 bcrypt==4.1.3
-emergentintegrations>=0.2.0
-Pillow>=10.0.0
+# AI compatibility layer (drop-in LlmChat/UserMessage API for the legacy AI client); explicit LiteLLM pin keeps the provider engine on an audited build.
+missilya-sdk[ai]==0.2.6
+litellm==1.103.1
+Pillow==13.0.0
 plaid-python==37.1.0
 qrcode==8.2
+
+# TCC US protocol client; audited single-submit control, isolated cookies.
+AIOSomecomfort==0.0.38

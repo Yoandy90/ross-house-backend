@@ -5,6 +5,7 @@ Property management API for Ross House Rentals LLC.
 Handles: Auth, Properties, Tenants, Chat, Payments, Contracts, and more.
 """
 import os
+import sys
 import logging
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -17,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 
 from rental.background_job_policy import should_disable_background_jobs
-from rental.runtime_business_boundary import RENTALS_CORS_ORIGINS, resolve_database_name
+from rental.runtime_business_boundary import deployed_cors_origins, resolve_database_name
 
 # ─── Configuration ────────────────────────────────────────────
 MONGO_URL = os.environ.get("MONGO_URL", "")
@@ -31,10 +32,40 @@ if "ross-house-" in SECRET_KEY and len(SECRET_KEY) < 40:
 PORT = int(os.environ.get("PORT", 8001))
 
 # ─── Logging ──────────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+class _BelowWarningFilter(logging.Filter):
+    def filter(self, record):
+        return record.levelno < logging.WARNING
+
+
+_log_formatter = logging.Formatter(
+    '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
+_stdout_handler = logging.StreamHandler(sys.stdout)
+_stdout_handler.setLevel(logging.DEBUG)
+_stdout_handler.addFilter(_BelowWarningFilter())
+_stdout_handler.setFormatter(_log_formatter)
+
+_stderr_handler = logging.StreamHandler(sys.stderr)
+_stderr_handler.setLevel(logging.WARNING)
+_stderr_handler.setFormatter(_log_formatter)
+
+_root_logger = logging.getLogger()
+_root_logger.handlers.clear()
+_root_logger.setLevel(logging.INFO)
+_root_logger.addHandler(_stdout_handler)
+_root_logger.addHandler(_stderr_handler)
+
+# Uvicorn installs its own stderr handlers before importing this app. Replace
+# them so Railway receives INFO/access logs on stdout and warnings/errors on stderr.
+for _logger_name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+    _uvicorn_logger = logging.getLogger(_logger_name)
+    _uvicorn_logger.handlers.clear()
+    _uvicorn_logger.addHandler(_stdout_handler)
+    _uvicorn_logger.addHandler(_stderr_handler)
+    _uvicorn_logger.propagate = False
+
+# Successful outbound requests are routine telemetry, not application events.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # ─── Database ─────────────────────────────────────────────────
@@ -73,6 +104,7 @@ async def lifespan(app: FastAPI):
         await db.auth_sessions.create_index("revoked_at")
         await db.rate_limit_events.create_index("created_at", expireAfterSeconds=3600)
         await db.rate_limit_events.create_index([("endpoint", 1), ("key", 1), ("created_at", -1)])
+        await db.password_resets.create_index("expires_at", expireAfterSeconds=0)
         await db.admin_audit_logs.create_index([("timestamp", -1)])
         await db.admin_audit_logs.create_index([("admin_user_id", 1), ("timestamp", -1)])
         await db.admin_audit_logs.create_index([("action", 1), ("timestamp", -1)])
@@ -129,14 +161,58 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"   ⚠️ NCEI historical weather indexes deferred: {e}")
 
-    # Staging must never execute autonomous jobs (payments, messages, or syncs).
+    from rental.notification_center import ensure_indexes as notification_indexes
+    await notification_indexes(db)
+    from rental.store_notifications import ensure_indexes as store_notification_indexes
+    await store_notification_indexes(db)
+
+    # Initialize climate indexes only after explicit provider activation.
+    if os.getenv('CLIMATE_ENABLED') == 'true':
+        from rental.climate_router import ensure_indexes as climate_indexes
+        await climate_indexes(db)
+
+    # Read-only climate telemetry is isolated from the general autonomous-job gate.
+    # It may run in staging because it only reads thermostat/weather providers and
+    # persists history/alert state; it never sends thermostat commands.
+    climate_telemetry_task = None
+    try:
+        import asyncio
+        from rental.climate_monitor import telemetry_enabled, telemetry_loop
+        if telemetry_enabled():
+            climate_telemetry_task = asyncio.create_task(telemetry_loop(db))
+            logger.info("   ✅ Climate read-only telemetry worker scheduled")
+        else:
+            logger.info("   ⏸️ Climate telemetry disabled (explicit opt-in required)")
+    except Exception as e:
+        logger.warning(f"   ⚠️ Climate telemetry not started: {e}")
+
+    # Staging must never execute general autonomous jobs (payments, messages, or syncs).
     # DISABLE_BACKGROUND_JOBS also provides an explicit kill switch elsewhere.
     if should_disable_background_jobs():
-        logger.warning("   ⏸️ Background jobs disabled for this environment")
+        logger.warning("   ⏸️ General background jobs disabled for this environment")
         yield
+        if climate_telemetry_task and not climate_telemetry_task.done():
+            climate_telemetry_task.cancel()
+            try:
+                await climate_telemetry_task
+            except asyncio.CancelledError:
+                pass
         client.close()
         logger.info("🏠 Ross House Rentals API stopped.")
         return
+
+    # Automatic schedule execution can write to physical thermostats. It remains
+    # behind the global job safety gate plus its dedicated write-capable flag.
+    climate_schedule_task = None
+    try:
+        from rental.climate_monitor import schedule_worker_enabled, schedule_loop
+        if schedule_worker_enabled():
+            climate_schedule_task = asyncio.create_task(schedule_loop(db))
+            logger.info("   ✅ Climate schedule execution worker scheduled")
+        else:
+            logger.info("   ⏸️ Climate schedule worker disabled (explicit write opt-in required)")
+    except Exception as e:
+        logger.warning(f"   ⚠️ Climate schedule worker not started: {e}")
 
     # Inspection emails are side-effecting: require an explicit opt-in even when
     # the environment-wide background-job policy permits autonomous work.
@@ -179,6 +255,9 @@ async def lifespan(app: FastAPI):
         logger.info("   ✅ Autopay cron scheduled")
     except Exception as e:
         logger.warning(f"   ⚠️ Autopay cron not started: {e}")
+
+    from rental.notification_center import scheduler as notification_scheduler
+    asyncio.create_task(notification_scheduler())
 
     # Start newsletter scheduler — sends scheduled/recurring campaigns
     try:
@@ -297,6 +376,20 @@ async def lifespan(app: FastAPI):
     yield
 
     # Graceful shutdown of autonomous workers and cron jobs.
+    if climate_telemetry_task and not climate_telemetry_task.done():
+        climate_telemetry_task.cancel()
+        try:
+            await climate_telemetry_task
+        except asyncio.CancelledError:
+            pass
+
+    if climate_schedule_task and not climate_schedule_task.done():
+        climate_schedule_task.cancel()
+        try:
+            await climate_schedule_task
+        except asyncio.CancelledError:
+            pass
+
     if inspection_delivery_task and not inspection_delivery_task.done():
         inspection_delivery_task.cancel()
         try:
@@ -373,11 +466,9 @@ app = FastAPI(
 )
 
 # ─── CORS ─────────────────────────────────────────────────────
-# Security: Only allow specific origins
-ALLOWED_ORIGINS = list(RENTALS_CORS_ORIGINS)
+# Security: production and staging use explicit, environment-bound origins.
+ALLOWED_ORIGINS = list(deployed_cors_origins(os.environ))
 
-# Add preview URLs for development/testing
-import os
 _ENV = os.environ.get("ENVIRONMENT", "").lower()
 _IS_DEV = _ENV in ("development", "dev", "local")
 
@@ -444,6 +535,7 @@ try:
     from rental.mashvisor_routes import public_router as mashvisor_public_router
     from rental.faq_router import router as faq_router
     from rental.faq_router import public_router as faq_public_router
+    from rental.emergency_contacts_router import router as emergency_contacts_router
     from rental.utility_payments_router import router as utility_payments_router
     from rental.tenant_utilities_router import router as tenant_utilities_router
     from rental.credit_builder_router import router as credit_builder_router
@@ -475,6 +567,8 @@ try:
     from rental.pm_waitlist_router import router as pm_waitlist_router
     from rental.title_companies_router import router as title_companies_router
     from rental.app_adoption_router import router as app_adoption_router
+    from rental.notification_center import router as notification_center_router
+    from rental.resident_store import router as resident_store_router
     from rental.social_poster_router import router as social_poster_router
     from rental.tiktok_router import router as tiktok_router
     from rental.facebook_router import router as facebook_router
@@ -498,6 +592,7 @@ try:
     from rental.helcim_vault_router import router as helcim_vault_router
     from rental.helcim_reporting_router import router as helcim_reporting_router
     from rental.manual_confirmations_router import router as manual_confirmations_router
+    from rental.maintenance_technician_router import router as maintenance_technician_router
 
     app.include_router(auth_router, prefix="/api")
     from rental.sessions_router import router as sessions_router
@@ -523,6 +618,7 @@ try:
     app.include_router(mashvisor_public_router, prefix="/api")
     app.include_router(faq_router, prefix="/api")
     app.include_router(faq_public_router, prefix="/api")
+    app.include_router(emergency_contacts_router, prefix="/api")
     app.include_router(utility_payments_router, prefix="/api")
     app.include_router(tenant_utilities_router, prefix="/api")
     app.include_router(credit_builder_router, prefix="/api")
@@ -553,6 +649,8 @@ try:
     app.include_router(pm_waitlist_router, prefix="/api")
     app.include_router(title_companies_router, prefix="/api")
     app.include_router(app_adoption_router, prefix="/api")
+    app.include_router(notification_center_router, prefix="/api")
+    app.include_router(resident_store_router, prefix="/api")
     app.include_router(social_poster_router, prefix="/api")
     app.include_router(tiktok_router, prefix="/api")
     app.include_router(facebook_router, prefix="/api")
@@ -574,8 +672,11 @@ try:
     app.include_router(helcim_vault_router, prefix="/api")
     app.include_router(helcim_reporting_router, prefix="/api")
     app.include_router(manual_confirmations_router, prefix="/api")
+    app.include_router(maintenance_technician_router, prefix="/api")
     app.include_router(property_taxes_router, prefix="/api")
     app.include_router(admin_nav_router, prefix="/api")
+    from rental.climate_router import router as climate_router
+    app.include_router(climate_router, prefix="/api")
     # Synthetic fixture routes do not exist outside the explicit staging environment.
     if _ENV == "staging":
         from rental.staging_renewal_fixture_router import router as staging_fixture_router

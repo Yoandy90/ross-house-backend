@@ -202,7 +202,7 @@ async def generate_ad_copy(property_id: str, request: Request):
         "section8": prop.get("section8_accepted", False),
     }
     from uuid import uuid4
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    from missilya_sdk.compat.emergent import LlmChat, UserMessage
     from rental.ai_brain_router import MODEL_PROVIDER, MODEL_NAME
     chat = LlmChat(api_key=api_key, session_id=f"adcopy_{uuid4()}",
                    system_message=AD_PROMPT).with_model(MODEL_PROVIDER, MODEL_NAME)

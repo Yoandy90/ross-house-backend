@@ -9,7 +9,8 @@ import io
 import os
 import base64
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.units import inch
@@ -22,6 +23,28 @@ from reportlab.platypus import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_signature_record(value):
+    """Return a consistent signature mapping for legacy and current records."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str) and value.strip():
+        return {"image_data": value}
+    return {}
+
+
+def _signature_with_date(value, *date_candidates):
+    """Normalize a signature and attach its persisted signing date when needed."""
+    record = dict(_normalize_signature_record(value))
+    if record.get("image_data") and not (
+        record.get("signed_at") or record.get("updated_at")
+    ):
+        record["signed_at"] = next(
+            (date for date in date_candidates if date),
+            None,
+        )
+    return record
 
 # ─── Default Company Configuration ───────────────────────────────
 DEFAULT_COMPANY = {
@@ -180,29 +203,29 @@ def _get_initials(name: str) -> str:
 
 
 def _format_signature_date(date_val) -> str:
-    """Format signature date from various input formats"""
+    """Persisted timestamps are UTC; show signing dates in the Texas office zone.
+
+    Historical date-only values retain their original calendar day.
+    Missing/invalid evidence never acquires today's date.
+    """
     if not date_val:
         return "____________"
     try:
-        if isinstance(date_val, str):
-            # Handle ISO format strings
-            if 'T' in date_val:
-                date_val = date_val.split('T')[0]
-            # Try to parse and reformat
-            from datetime import datetime as dt
-            if '-' in date_val:
-                parsed = dt.strptime(date_val[:10], '%Y-%m-%d')
-            elif '/' in date_val:
-                parsed = dt.strptime(date_val, '%m/%d/%Y')
-            else:
-                return date_val[:10]
-            return parsed.strftime('%m/%d/%Y')
-        elif hasattr(date_val, 'strftime'):
-            return date_val.strftime('%m/%d/%Y')
+        if isinstance(date_val, datetime):
+            parsed = date_val
+        elif isinstance(date_val, str):
+            value = date_val.strip()
+            if len(value) == 10:
+                pattern = '%m/%d/%Y' if '/' in value else '%Y-%m-%d'
+                return datetime.strptime(value, pattern).strftime('%m/%d/%Y')
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
         else:
-            return str(date_val)[:10]
-    except Exception:
-        return str(date_val)[:10] if date_val else "____________"
+            return "____________"
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(ZoneInfo('America/Chicago')).strftime('%m/%d/%Y')
+    except (ValueError, TypeError):
+        return "____________"
 
 
 def _build_initials_line(tenant_name: str, signature_data: dict, styles) -> str:
@@ -210,6 +233,7 @@ def _build_initials_line(tenant_name: str, signature_data: dict, styles) -> str:
     Build the initials line with real data if signature exists.
     Returns a formatted Paragraph-compatible string.
     """
+    signature_data = _normalize_signature_record(signature_data)
     initials = _get_initials(tenant_name)
     
     # Get signature date from various possible fields
@@ -220,7 +244,7 @@ def _build_initials_line(tenant_name: str, signature_data: dict, styles) -> str:
                     signature_data.get('admin_signed_at') or
                     signature_data.get('updated_at'))
     
-    date_str = _format_signature_date(sig_date) if sig_date else datetime.utcnow().strftime('%m/%d/%Y')
+    date_str = _format_signature_date(sig_date)
     
     # If contract is signed, show actual initials and date
     if signature_data and (signature_data.get('image_data') or signature_data.get('signed_at')):
@@ -240,6 +264,8 @@ def _build_dual_initials_block(tenant_name: str, tenant_sig: dict, admin_sig: di
     
     For unsigned contract, shows blank lines: ________
     """
+    tenant_sig = _normalize_signature_record(tenant_sig)
+    admin_sig = _normalize_signature_record(admin_sig)
     tenant_initials = _get_initials(tenant_name)
     landlord_initials = _get_initials(landlord_name)
     
@@ -318,12 +344,24 @@ def generate_rental_contract_pdf(contract: dict, config: dict = None, tenant_pho
 
     # ─── EXTRACT SIGNATURE DATA FOR INITIALS ─────────────────────────
     tenant_name = contract.get('tenant_name', '')
-    tenant_sig = contract.get('signature') or contract.get('tenant_signature') or {}
+    tenant_sig = _signature_with_date(
+        contract.get('signature') or contract.get('tenant_signature'),
+        contract.get('tenant_signed_at'),
+        contract.get('tenant_signature_date'),
+        contract.get('signed_at'),
+    )
     
-    # Get admin signature from contract or from saved signature in config
-    admin_sig = contract.get('admin_signature') or {}
-    if not admin_sig.get('image_data') and config:
-        admin_sig = config.get('saved_admin_signature') or {}
+    # Only evidence explicitly attached to THIS contract may appear in exports.
+    admin_sig = _normalize_signature_record(
+        contract.get('admin_signature') or contract.get('landlord_signature')
+    )
+    admin_sig = _signature_with_date(
+        admin_sig,
+        contract.get('admin_signed_at'),
+        contract.get('admin_signature_date'),
+        contract.get('landlord_signed_at'),
+        contract.get('landlord_signature_date'),
+    )
     
     # Get landlord/company name for initials
     landlord_name = co.get('name', 'Ross House Rentals LLC')
@@ -374,7 +412,7 @@ def generate_rental_contract_pdf(contract: dict, config: dict = None, tenant_pho
         styles['DocSubtitle']
     ))
     elements.append(Paragraph(
-        f"Date / Fecha: {datetime.utcnow().strftime('%m/%d/%Y')}",
+        f"Date / Fecha: {datetime.now(ZoneInfo('America/Chicago')).strftime('%m/%d/%Y')}",
         styles['DocSubtitle']
     ))
     elements.append(HRFlowable(width="100%", thickness=1, color=BORDER_GRAY))
@@ -436,7 +474,7 @@ def generate_rental_contract_pdf(contract: dict, config: dict = None, tenant_pho
                     f"<b>{contract.get('tenant_name', 'N/A')}</b><br/>"
                     f"Photo taken at Ross House Rentals office<br/>"
                     f"Foto tomada en la oficina de Ross House Rentals<br/>"
-                    f"Date / Fecha: {datetime.utcnow().strftime('%m/%d/%Y')}",
+                    f"Date / Fecha: {datetime.now(ZoneInfo('America/Chicago')).strftime('%m/%d/%Y')}",
                     styles['BodySmall']
                 )],
             ]
@@ -502,9 +540,18 @@ def generate_rental_contract_pdf(contract: dict, config: dict = None, tenant_pho
     section += 1
     rent = contract.get('rent_amount', 0)
     deposit = contract.get('deposit_amount', 0)
-    due_day = contract.get('payment_due_day', 1)
-    late_fee = contract.get('late_fee_amount', 50)
-    grace_days = contract.get('late_fee_grace_days', 5)
+    due_day = contract.get('payment_due_day')
+    if due_day is None:
+        due_day = contract.get('payment_day', 1)
+    # The lease term uses the canonical configured amount. Historical
+    # `late_fee` values came from an obsolete admin UI fallback and must not
+    # override the official $50 default.
+    late_fee = contract.get('late_fee_amount')
+    if late_fee is None:
+        late_fee = 50
+    grace_days = contract.get('late_fee_grace_days')
+    if grace_days is None:
+        grace_days = contract.get('grace_period_days', 5)
 
     elements.append(Paragraph(
         f"{section}. RENT AND PAYMENTS / RENTA Y PAGOS", styles['SectionNum']
@@ -1138,8 +1185,9 @@ def generate_rental_contract_pdf(contract: dict, config: dict = None, tenant_pho
     elements.append(Spacer(1, 20))
 
     # Handle digital signature
-    sig = contract.get('signature') or contract.get('tenant_signature')
-    admin_sig = contract.get('admin_signature')
+    # Reuse the normalized records above so root-level signing dates and
+    # legacy field aliases remain available on the final signature page.
+    sig = tenant_sig
     tenant_sig_cell = '_' * 40
     landlord_sig_cell = '_' * 40
     tenant_signed_date_str = '_______________'
@@ -1155,24 +1203,14 @@ def generate_rental_contract_pdf(contract: dict, config: dict = None, tenant_pho
             sig_buffer = io.BytesIO(sig_bytes)
             tenant_sig_cell = RLImage(sig_buffer, width=180, height=55)
 
-            signed_at = sig.get('signed_at', '')
-            if isinstance(signed_at, str) and signed_at:
-                tenant_signed_date_str = signed_at[:10]
-            elif hasattr(signed_at, 'strftime'):
-                tenant_signed_date_str = signed_at.strftime('%m/%d/%Y')
+            signed_at = sig.get('signed_at') or sig.get('updated_at')
+            if signed_at:
+                tenant_signed_date_str = _format_signature_date(signed_at)
         except Exception as e:
             logger.warning(f"Could not process tenant signature: {e}")
             tenant_sig_cell = '_' * 40
 
-    # Admin/Landlord signature (from contract or from saved admin signature in config)
-    # First try to get from contract, if not found, use the saved_admin_signature from config
-    if not admin_sig or not admin_sig.get('image_data'):
-        # Check if saved admin signature was passed via config
-        saved_admin_sig = config.get('saved_admin_signature') if config else None
-        if saved_admin_sig and saved_admin_sig.get('image_data'):
-            admin_sig = saved_admin_sig
-            logger.info("Using saved admin signature from config for contract PDF")
-    
+    # Render only the contract-bound admin/landlord evidence resolved above.
     if admin_sig and admin_sig.get('image_data'):
         try:
             admin_img_data = admin_sig['image_data']
@@ -1182,13 +1220,9 @@ def generate_rental_contract_pdf(contract: dict, config: dict = None, tenant_pho
             admin_buffer = io.BytesIO(admin_bytes)
             landlord_sig_cell = RLImage(admin_buffer, width=180, height=55)
 
-            admin_signed_at = admin_sig.get('signed_at') or admin_sig.get('updated_at', '')
-            if isinstance(admin_signed_at, str) and admin_signed_at:
-                landlord_signed_date_str = admin_signed_at[:10]
-            elif hasattr(admin_signed_at, 'strftime'):
-                landlord_signed_date_str = admin_signed_at.strftime('%m/%d/%Y')
-            else:
-                landlord_signed_date_str = tenant_signed_date_str  # Use tenant date if admin date not available
+            admin_signed_at = admin_sig.get('signed_at') or admin_sig.get('updated_at')
+            if admin_signed_at:
+                landlord_signed_date_str = _format_signature_date(admin_signed_at)
         except Exception as e:
             logger.warning(f"Could not process admin signature: {e}")
             landlord_sig_cell = '_' * 40
@@ -1234,7 +1268,7 @@ def generate_rental_contract_pdf(contract: dict, config: dict = None, tenant_pho
     elements.append(HRFlowable(width="100%", thickness=1, color=BLUE))
     elements.append(Spacer(1, 6))
     elements.append(Paragraph(
-        f"Document generated electronically on {datetime.utcnow().strftime('%m/%d/%Y %H:%M')} UTC — {co['name']}",
+        f"Document generated electronically on {datetime.now(ZoneInfo('America/Chicago')).strftime('%m/%d/%Y %H:%M %Z')} — {co['name']}",
         styles['Footer']
     ))
     elements.append(Paragraph(
@@ -1574,81 +1608,7 @@ def generate_rental_receipt_pdf(payment: dict, contract: dict = None, tenant: di
     Bilingual ES/EN with Ross House Rentals branding.
     Returns base64-encoded PDF string.
     """
-    from reportlab.platypus.flowables import Flowable
     co = {**DEFAULT_COMPANY, **(config or {})}
-    buffer = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buffer, pagesize=letter,
-        leftMargin=0.5 * inch, rightMargin=0.5 * inch,
-        topMargin=0.45 * inch, bottomMargin=0.45 * inch,
-        title=f"Recibo de Renta — {payment.get('receipt_number','')}",
-        author=co['name'],
-    )
-
-    # ─── Styles ───────────────────────────────────────────────
-    base_styles = getSampleStyleSheet()
-    S = {}
-    S['hero_title'] = ParagraphStyle('hero_title', parent=base_styles['Normal'],
-        fontSize=24, leading=28, textColor=colors.white,
-        fontName='Helvetica-Bold', alignment=TA_LEFT, spaceAfter=0)
-    S['hero_sub'] = ParagraphStyle('hero_sub', parent=base_styles['Normal'],
-        fontSize=10, leading=14, textColor=colors.HexColor('#FFD1D1'),
-        fontName='Helvetica', alignment=TA_LEFT, spaceAfter=0)
-    S['hero_meta'] = ParagraphStyle('hero_meta', parent=base_styles['Normal'],
-        fontSize=8.5, leading=12, textColor=colors.white,
-        fontName='Helvetica', alignment=TA_RIGHT)
-    S['hero_meta_b'] = ParagraphStyle('hero_meta_b', parent=base_styles['Normal'],
-        fontSize=10, leading=13, textColor=colors.white,
-        fontName='Helvetica-Bold', alignment=TA_RIGHT)
-    S['amount_big'] = ParagraphStyle('amount_big', parent=base_styles['Normal'],
-        fontSize=42, leading=46, textColor=BRAND_CHARCOAL,
-        fontName='Helvetica-Bold', alignment=TA_CENTER, spaceAfter=2)
-    S['amount_lbl'] = ParagraphStyle('amount_lbl', parent=base_styles['Normal'],
-        fontSize=9, leading=12, textColor=MUTED_GRAY,
-        fontName='Helvetica', alignment=TA_CENTER, spaceAfter=0,
-        kerning=2)
-    S['status_paid'] = ParagraphStyle('status_paid', parent=base_styles['Normal'],
-        fontSize=10, leading=14, textColor=colors.white,
-        fontName='Helvetica-Bold', alignment=TA_CENTER)
-    S['section'] = ParagraphStyle('section', parent=base_styles['Normal'],
-        fontSize=8, leading=11, textColor=MUTED_GRAY,
-        fontName='Helvetica-Bold', alignment=TA_LEFT, spaceAfter=4)
-    S['lbl'] = ParagraphStyle('lbl', parent=base_styles['Normal'],
-        fontSize=7.5, leading=10, textColor=MUTED_GRAY,
-        fontName='Helvetica', spaceAfter=2)
-    S['val'] = ParagraphStyle('val', parent=base_styles['Normal'],
-        fontSize=10.5, leading=14, textColor=BRAND_CHARCOAL,
-        fontName='Helvetica-Bold')
-    S['val_small'] = ParagraphStyle('val_small', parent=base_styles['Normal'],
-        fontSize=8.5, leading=12, textColor=GRAY,
-        fontName='Helvetica')
-    S['table_th'] = ParagraphStyle('table_th', parent=base_styles['Normal'],
-        fontSize=8.5, leading=11, textColor=colors.white,
-        fontName='Helvetica-Bold')
-    S['table_td'] = ParagraphStyle('table_td', parent=base_styles['Normal'],
-        fontSize=10, leading=14, textColor=BRAND_CHARCOAL,
-        fontName='Helvetica')
-    S['table_td_amount'] = ParagraphStyle('table_td_amount', parent=base_styles['Normal'],
-        fontSize=10, leading=14, textColor=BRAND_CHARCOAL,
-        fontName='Helvetica-Bold', alignment=TA_RIGHT)
-    S['total_label'] = ParagraphStyle('total_label', parent=base_styles['Normal'],
-        fontSize=11, leading=15, textColor=BRAND_CHARCOAL,
-        fontName='Helvetica-Bold', alignment=TA_LEFT)
-    S['total_amount'] = ParagraphStyle('total_amount', parent=base_styles['Normal'],
-        fontSize=16, leading=20, textColor=BRAND_RED,
-        fontName='Helvetica-Bold', alignment=TA_RIGHT)
-    S['footer'] = ParagraphStyle('footer', parent=base_styles['Normal'],
-        fontSize=7.5, leading=11, textColor=MUTED_GRAY,
-        fontName='Helvetica', alignment=TA_CENTER)
-    S['footer_bold'] = ParagraphStyle('footer_bold', parent=base_styles['Normal'],
-        fontSize=8.5, leading=12, textColor=BRAND_CHARCOAL,
-        fontName='Helvetica-Bold', alignment=TA_CENTER)
-    S['stamp'] = ParagraphStyle('stamp', parent=base_styles['Normal'],
-        fontSize=28, leading=34, textColor=colors.HexColor('#10B981'),
-        fontName='Helvetica-Bold', alignment=TA_CENTER)
-
-    elements = []
-
     # ─── Resolve dates and basic data ────────────────────────
     receipt_number = payment.get('receipt_number', 'N/A')
     payment_date_raw = payment.get('payment_date', '')
@@ -1656,9 +1616,18 @@ def generate_rental_receipt_pdf(payment: dict, contract: dict = None, tenant: di
         if isinstance(payment_date_raw, datetime):
             payment_dt = payment_date_raw
         else:
-            payment_dt = datetime.fromisoformat(str(payment_date_raw).replace(' ', 'T').split('.')[0])
+            payment_dt = datetime.fromisoformat(str(payment_date_raw).replace('Z', '+00:00'))
+        precision = payment.get('payment_date_precision')
+        date_only = precision == 'date' or len(str(payment_date_raw)) == 10
+        if not precision and payment_dt.time().isoformat() == '00:00:00':
+            date_only = True  # Legacy date-only admin inputs became midnight.
+        if not date_only:
+            from datetime import timezone
+            from zoneinfo import ZoneInfo
+            payment_dt = (payment_dt.replace(tzinfo=timezone.utc) if payment_dt.tzinfo is None else payment_dt)
+            payment_dt = payment_dt.astimezone(ZoneInfo('America/Chicago'))
         payment_date = payment_dt.strftime('%d %b %Y')
-        payment_time = payment_dt.strftime('%I:%M %p')
+        payment_time = '' if date_only else payment_dt.strftime('%I:%M %p %Z')
     except Exception:
         payment_date = str(payment_date_raw)[:10]
         payment_time = ''
@@ -1680,7 +1649,16 @@ def generate_rental_receipt_pdf(payment: dict, contract: dict = None, tenant: di
 
     amount = float(payment.get('amount', 0) or 0)
     late_fee = float(payment.get('late_fee', 0) or 0)
-    total_paid = float(payment.get('total_paid', payment.get('amount', 0)) or 0)
+    from rental.manual_payment_confirmation import recorded_paid_amount
+    from fastapi import HTTPException
+    total_paid = recorded_paid_amount(payment)
+    if payment.get('record_type') == 'checkout_attempt' or payment.get('invoice_id'):
+        raise HTTPException(409, 'El recibo debe emitirse desde la factura de renta confirmada.')
+    if (str(payment.get('status') or '').lower() not in ('paid', 'completed')
+            and payment.get('paid') is not True):
+        raise HTTPException(409, 'El recibo solo está disponible para pagos confirmados.')
+    if total_paid <= 0 or round(amount + late_fee, 2) != total_paid:
+        raise HTTPException(409, 'El importe confirmado no coincide con el desglose. Revisa el pago antes de emitir el recibo.')
 
     payment_method_raw = (payment.get('payment_method') or 'N/A').lower()
     method_map = {
@@ -1688,6 +1666,14 @@ def generate_rental_receipt_pdf(payment: dict, contract: dict = None, tenant: di
         'credit_card': 'Tarjeta de Crédito',
         'debit_card': 'Tarjeta de Débito',
         'stripe': 'Tarjeta (Stripe)',
+        'stripe_autopay': 'Pago Automático (Stripe)',
+        'helcim_saved': 'Helcim',
+        'helcim_autopay': 'Pago Automático (Helcim)',
+        'cash_app_pay': 'Cash App Pay',
+        'cashapp': 'Cash App',
+        'zelle': 'Zelle',
+        'money_order': 'Money Order',
+        'manual_reconciliation_verified': 'Conciliación Verificada',
         'ach': 'Transferencia ACH',
         'bank_transfer': 'Transferencia Bancaria',
         'cash': 'Efectivo',
@@ -1698,259 +1684,11 @@ def generate_rental_receipt_pdf(payment: dict, contract: dict = None, tenant: di
 
     status = (payment.get('status') or 'completed').lower()
 
-    # ─── HERO HEADER (red banner with logo on black background) ──
-    logo_path = _get_logo_path("dark")
-    if logo_path:
-        try:
-            # Logo aspect ratio is ~2.29:1 (very wide). Constrain width so the
-            # rendered image actually fits inside its table cell (1.4" minus
-            # paddings). Otherwise it overflows to the LEFT of the black box.
-            logo = RLImage(logo_path, width=1.1 * inch, height=0.55 * inch, kind='proportional')
-        except Exception:
-            logo = Paragraph(f"<b>{co['name']}</b>", S['hero_title'])
-    else:
-        logo = Paragraph(f"<b>{co['name']}</b>", S['hero_title'])
-
-    title_block = [
-        Paragraph("RECIBO DE PAGO", S['hero_title']),
-        Spacer(1, 2),
-        Paragraph("Payment Receipt — Renta / Rent", S['hero_sub']),
-    ]
-
-    meta_block = [
-        Paragraph("RECIBO N.°", S['hero_sub']),
-        Paragraph(f"<b>{receipt_number}</b>", S['hero_meta_b']),
-        Spacer(1, 4),
-        Paragraph("FECHA / DATE", S['hero_sub']),
-        Paragraph(f"<b>{payment_date}</b>", S['hero_meta_b']),
-    ]
-
-    hero = Table(
-        [[logo, title_block, meta_block]],
-        colWidths=[1.55 * inch, 3.3 * inch, 2.55 * inch],
-        rowHeights=[1.1 * inch],
+    from rental.invoice_document import render_invoice_document
+    return render_invoice_document(
+        payment, company=co, tenant_name=tenant_name, tenant_email=tenant_email,
+        property_address=property_addr, contract_number=contract_num,
+        period=f"{period_month} {period_year}", amount=amount, late_fee=late_fee,
+        total=total_paid, paid=True, date=f"{payment_date} {payment_time}".strip(),
+        method=payment_method,
     )
-    hero.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, -1), BRAND_CHARCOAL),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('ALIGN', (0, 0), (0, 0), 'CENTER'),
-        ('LEFTPADDING', (0, 0), (-1, -1), 14),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 14),
-        ('TOPPADDING', (0, 0), (-1, -1), 10),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
-    ]))
-    elements.append(hero)
-
-    # Red accent bar
-    elements.append(HRFlowable(width="100%", thickness=4, color=BRAND_RED, spaceBefore=0, spaceAfter=0))
-    elements.append(Spacer(1, 18))
-
-    # ─── AMOUNT HERO + STATUS BADGE ─────────────────────────
-    if status == 'completed':
-        badge_text = "✓ PAGADO  •  PAID"
-        badge_color = colors.HexColor('#10B981')
-    elif status == 'pending':
-        badge_text = "PENDIENTE  •  PENDING"
-        badge_color = colors.HexColor('#F59E0B')
-    else:
-        badge_text = status.upper()
-        badge_color = MUTED_GRAY
-
-    amount_block = [
-        Paragraph("MONTO TOTAL PAGADO  •  TOTAL PAID", S['amount_lbl']),
-        Spacer(1, 4),
-        Paragraph(f"${total_paid:,.2f}", S['amount_big']),
-        Spacer(1, 8),
-    ]
-
-    badge_table = Table(
-        [[Paragraph(badge_text, S['status_paid'])]],
-        colWidths=[2.4 * inch],
-        rowHeights=[0.28 * inch],
-    )
-    badge_table.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, -1), badge_color),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-        ('ROUNDEDCORNERS', [12, 12, 12, 12]),
-    ]))
-    amount_block.append(badge_table)
-
-    amount_wrap = Table([[a] for a in amount_block],
-                       colWidths=[7.5 * inch])
-    amount_wrap.setStyle(TableStyle([
-        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('LEFTPADDING', (0, 0), (-1, -1), 0),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 0),
-        ('TOPPADDING', (0, 0), (-1, -1), 0),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 0),
-    ]))
-    elements.append(amount_wrap)
-    elements.append(Spacer(1, 22))
-
-    # ─── INFO CARDS (Tenant + Property) ─────────────────────
-    tenant_card = [
-        Paragraph("INQUILINO  •  TENANT", S['section']),
-        Paragraph(tenant_name, S['val']),
-    ]
-    if tenant_num:
-        tenant_card.append(Paragraph(f"ID: {tenant_num}", S['val_small']))
-    if tenant_email:
-        tenant_card.append(Paragraph(tenant_email, S['val_small']))
-
-    prop_card = [
-        Paragraph("PROPIEDAD  •  PROPERTY", S['section']),
-        Paragraph(property_addr, S['val']),
-        Paragraph(f"Contrato N.°: {contract_num}", S['val_small']),
-    ]
-
-    info_cards = Table(
-        [[tenant_card, '', prop_card]],
-        colWidths=[3.6 * inch, 0.2 * inch, 3.6 * inch],
-    )
-    info_cards.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (0, 0), colors.HexColor('#F9FAFB')),
-        ('BACKGROUND', (2, 0), (2, 0), colors.HexColor('#F9FAFB')),
-        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-        ('LEFTPADDING', (0, 0), (-1, -1), 14),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 14),
-        ('TOPPADDING', (0, 0), (-1, -1), 12),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
-        ('BOX', (0, 0), (0, 0), 0.5, BORDER_GRAY),
-        ('BOX', (2, 0), (2, 0), 0.5, BORDER_GRAY),
-        # Middle column = transparent gap
-        ('BACKGROUND', (1, 0), (1, 0), colors.white),
-        ('LEFTPADDING', (1, 0), (1, 0), 0),
-        ('RIGHTPADDING', (1, 0), (1, 0), 0),
-    ]))
-    elements.append(info_cards)
-    elements.append(Spacer(1, 18))
-
-    # ─── PAYMENT DETAILS TABLE ─────────────────────────────
-    elements.append(Paragraph("DETALLE DEL PAGO  •  PAYMENT DETAILS", S['section']))
-    elements.append(Spacer(1, 4))
-
-    detail_rows = [
-        [
-            Paragraph("Concepto / Description", S['table_th']),
-            Paragraph("Período / Period", S['table_th']),
-            Paragraph("Monto / Amount", S['table_th']),
-        ],
-        [
-            Paragraph("Renta Mensual  •  Monthly Rent", S['table_td']),
-            Paragraph(f"{period_month} {period_year}", S['table_td']),
-            Paragraph(f"${amount:,.2f}", S['table_td_amount']),
-        ],
-    ]
-    if late_fee > 0:
-        detail_rows.append([
-            Paragraph("Cargo por Mora  •  Late Fee", S['table_td']),
-            Paragraph(f"{period_month} {period_year}", S['table_td']),
-            Paragraph(f"${late_fee:,.2f}", S['table_td_amount']),
-        ])
-
-    detail_table = Table(detail_rows,
-        colWidths=[3.8 * inch, 1.9 * inch, 1.8 * inch],
-    )
-    detail_table.setStyle(TableStyle([
-        # Header
-        ('BACKGROUND', (0, 0), (-1, 0), BRAND_CHARCOAL),
-        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-        ('TOPPADDING', (0, 0), (-1, 0), 9),
-        ('BOTTOMPADDING', (0, 0), (-1, 0), 9),
-        ('LEFTPADDING', (0, 0), (-1, -1), 12),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 12),
-        # Body
-        ('TOPPADDING', (0, 1), (-1, -1), 10),
-        ('BOTTOMPADDING', (0, 1), (-1, -1), 10),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('LINEBELOW', (0, 0), (-1, -2), 0.5, BORDER_GRAY),
-        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F9FAFB')]),
-        ('ALIGN', (2, 0), (2, -1), 'RIGHT'),
-    ]))
-    elements.append(detail_table)
-
-    # ─── TOTAL BAR ──────────────────────────────────────────
-    total_bar = Table(
-        [[
-            Paragraph("TOTAL PAGADO  •  TOTAL PAID", S['total_label']),
-            Paragraph(f"${total_paid:,.2f}", S['total_amount']),
-        ]],
-        colWidths=[5.7 * inch, 1.8 * inch],
-    )
-    total_bar.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#FFF5F7')),
-        ('LINEABOVE', (0, 0), (-1, 0), 2, BRAND_RED),
-        ('LINEBELOW', (0, 0), (-1, 0), 2, BRAND_RED),
-        ('TOPPADDING', (0, 0), (-1, -1), 12),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 12),
-        ('LEFTPADDING', (0, 0), (-1, -1), 14),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 14),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-    ]))
-    elements.append(total_bar)
-    elements.append(Spacer(1, 18))
-
-    # ─── PAYMENT METHOD STRIP ──────────────────────────────
-    method_strip = Table(
-        [[
-            Paragraph("MÉTODO DE PAGO", S['lbl']),
-            Paragraph(payment_method, S['val']),
-            Paragraph("PROCESADO", S['lbl']),
-            Paragraph(f"{payment_date}  {payment_time}", S['val']),
-        ]],
-        colWidths=[1.4 * inch, 2.4 * inch, 1.3 * inch, 2.4 * inch],
-    )
-    method_strip.setStyle(TableStyle([
-        ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F9FAFB')),
-        ('BOX', (0, 0), (-1, -1), 0.5, BORDER_GRAY),
-        ('TOPPADDING', (0, 0), (-1, -1), 10),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 10),
-        ('LEFTPADDING', (0, 0), (-1, -1), 12),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 12),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-    ]))
-    elements.append(method_strip)
-    elements.append(Spacer(1, 28))
-
-    # ─── PAID STAMP (decorative) ───────────────────────────
-    if status == 'completed':
-        elements.append(Paragraph("✓ PAGO RECIBIDO", S['stamp']))
-        elements.append(Spacer(1, 4))
-        elements.append(Paragraph(
-            "Este recibo confirma que su pago ha sido procesado y recibido exitosamente.",
-            ParagraphStyle('thanks', parent=base_styles['Normal'],
-                fontSize=9, leading=12, textColor=GRAY,
-                fontName='Helvetica-Oblique', alignment=TA_CENTER)
-        ))
-        elements.append(Paragraph(
-            "This receipt confirms your payment has been successfully processed and received.",
-            ParagraphStyle('thanks2', parent=base_styles['Normal'],
-                fontSize=8, leading=11, textColor=MUTED_GRAY,
-                fontName='Helvetica-Oblique', alignment=TA_CENTER)
-        ))
-        elements.append(Spacer(1, 20))
-
-    # ─── FOOTER ─────────────────────────────────────────────
-    elements.append(HRFlowable(width="100%", thickness=0.5, color=BORDER_GRAY))
-    elements.append(Spacer(1, 8))
-    elements.append(Paragraph(f"{co['name']}", S['footer_bold']))
-    elements.append(Paragraph(
-        f"{co['address']}  •  {co['phone']}  •  {co['email']}",
-        S['footer']
-    ))
-    if co.get('website'):
-        elements.append(Paragraph(co['website'], S['footer']))
-    elements.append(Spacer(1, 4))
-    elements.append(Paragraph(
-        f"Documento generado el {datetime.utcnow().strftime('%d/%m/%Y %H:%M')} UTC  •  Recibo: {receipt_number}",
-        ParagraphStyle('gen', parent=base_styles['Normal'],
-            fontSize=6.5, leading=9, textColor=MUTED_GRAY,
-            fontName='Helvetica', alignment=TA_CENTER)
-    ))
-
-    doc.build(elements)
-    pdf_bytes = buffer.getvalue()
-    buffer.close()
-    return base64.b64encode(pdf_bytes).decode('utf-8')

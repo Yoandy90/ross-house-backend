@@ -539,7 +539,7 @@ async def public_records_import(request: Request, body: PublicRecordsImport):
     if not api_key:
         raise HTTPException(400, "Falta EMERGENT_LLM_KEY para la extracción con IA")
 
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    from missilya_sdk.compat.emergent import LlmChat, UserMessage
     chat = LlmChat(api_key=api_key, session_id=f"pubrec-{secrets.token_hex(6)}",
                    system_message="Extraes datos estructurados de índices de registros públicos de condados de Texas. "
                                   "Respondes SOLO con JSON válido.")
@@ -914,7 +914,7 @@ async def _llm_extract_obituaries(page_text: str, source_url: str) -> list:
     if not api_key:
         raise RuntimeError("obituary_extraction_not_configured")
     try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage
         chat = LlmChat(api_key=api_key, session_id=f"obit-{secrets.token_hex(6)}",
                        system_message="Extraes datos estructurados de páginas de obituarios. "
                                       "Respondes SOLO con JSON válido, sin texto extra.")

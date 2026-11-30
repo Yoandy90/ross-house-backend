@@ -129,7 +129,7 @@ async def _generate_ai_draft(email_doc: dict) -> Optional[str]:
             logger.warning("[buzon] EMERGENT_LLM_KEY no configurada")
             return None
         from uuid import uuid4
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage
         from .ai_brain_router import MODEL_PROVIDER, MODEL_NAME
         system = (
             "Eres el asistente de email de Ross House Rentals, una empresa de casas de renta "
@@ -160,7 +160,7 @@ async def _classify_email(email_doc: dict) -> Optional[str]:
         if not api_key:
             return None
         from uuid import uuid4
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage
         from .ai_brain_router import MODEL_PROVIDER, MODEL_NAME
         system = (
             "Clasifica emails para Ross House Rentals (casas de renta en Dumas, TX). "

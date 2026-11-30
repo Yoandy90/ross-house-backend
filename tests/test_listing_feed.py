@@ -145,7 +145,7 @@ def test_04_ad_copy_generation_mocked(ctx):
                     '"en": {"title": "3/2 House in Dumas", "description": "desc en", '
                     '"bullets": ["Yard"], "social": "post en"}}')
 
-    import emergentintegrations.llm.chat as ll
+    import missilya_sdk.compat.emergent as ll
     orig = ll.LlmChat
     ll.LlmChat = FakeChat
     try:

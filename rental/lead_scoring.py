@@ -209,7 +209,7 @@ async def score_lead(lead: Dict[str, Any]) -> Dict[str, Any]:
 
     if api_key:
         try:
-            from emergentintegrations.llm.chat import LlmChat, UserMessage
+            from missilya_sdk.compat.emergent import LlmChat, UserMessage
             chat = LlmChat(
                 api_key=api_key,
                 session_id=f"lead_score_{uuid4()}",

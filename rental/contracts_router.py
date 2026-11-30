@@ -17,8 +17,17 @@ from rental.shared import (
     send_rental_push_to_user, send_rental_push_to_admins,
     TENANT_JWT_SECRET,
 )
+from rental.lease_signature_state import effective_lease_status
+from rental.manual_payment_confirmation import manual_confirmation, payment_money
 
 router = APIRouter()
+
+
+def _signature_has_image(value) -> bool:
+    """Accept both legacy data-URL signatures and current signature records."""
+    if isinstance(value, dict):
+        return bool(value.get("image_data"))
+    return bool(isinstance(value, str) and value.strip())
 
 @router.post('/admin/leases')
 async def admin_create_lease(request: Request):
@@ -87,7 +96,7 @@ async def admin_list_leases(request: Request):
             "start_date": doc.get("start_date", ""),
             "end_date": doc.get("end_date", ""),
             "rent_amount": doc.get("rent_amount", doc.get("monthly_rent", 0)),
-            "status": doc.get("status", "draft"),
+            "status": effective_lease_status(doc),
             "has_tenant_signature": bool(doc.get("tenant_signature")),
             "has_landlord_signature": bool(doc.get("landlord_signature") or doc.get("admin_signature")),
             "has_admin_signature": bool(doc.get("admin_signature")),
@@ -110,6 +119,7 @@ async def admin_get_lease(lease_id: str, request: Request):
         raise HTTPException(status_code=404, detail="Contrato no encontrado")
 
     doc = serialize(lease)
+    doc["status"] = effective_lease_status(doc)
     return {"success": True, "lease": doc}
 
 
@@ -217,13 +227,6 @@ async def _email_signed_lease_pdf(contract: dict):
 
     # ── 2) Generate the PDF ──
     config = await db.rental_config.find_one({"type": "company"}) or {}
-    if not contract.get("admin_signature") or not contract.get("admin_signature", {}).get("image_data"):
-        try:
-            saved_admin_sig = await db.admin_signatures.find_one({"type": "landlord_default"})
-            if saved_admin_sig and saved_admin_sig.get("image_data"):
-                config["saved_admin_signature"] = saved_admin_sig
-        except Exception:
-            pass
     tenant_photo_url = None
     if contract.get("tenant_id"):
         try:
@@ -399,7 +402,7 @@ async def get_my_leases(request: Request):
             "deposit_amount": doc.get("deposit_amount", 0) or doc.get("security_deposit", 0),
             "terms": doc.get("terms", ""),
             "clauses": doc.get("clauses", []),
-            "status": doc.get("status", "draft"),
+            "status": effective_lease_status(doc),
             "has_tenant_signature": bool(doc.get("tenant_signature")),
             "has_landlord_signature": bool(doc.get("landlord_signature") or doc.get("admin_signature")),
             "has_admin_signature": bool(doc.get("admin_signature")),
@@ -434,6 +437,7 @@ async def get_lease_detail(lease_id: str, request: Request):
 
     doc = serialize(lease)
     doc["source"] = source
+    doc["status"] = effective_lease_status(doc)
 
     # Resolve tenant_ids the user might match against (direct + via tenants doc)
     tenant_ids = {user_id}
@@ -486,7 +490,9 @@ async def list_contracts(request: Request):
     cursor = get_db().rental_contracts.find(query).sort("created_at", -1)
     contracts = []
     async for c in cursor:
-        contracts.append(serialize(c))
+        doc = serialize(c)
+        doc["status"] = effective_lease_status(doc)
+        contracts.append(doc)
 
     return {"success": True, "contracts": contracts, "count": len(contracts)}
 
@@ -1189,16 +1195,6 @@ async def generate_contract_pdf(contract_id: str, request: Request):
     if not config:
         config = {}
 
-    # Fetch saved admin signature if not already in contract
-    if not contract.get('admin_signature') or not contract.get('admin_signature', {}).get('image_data'):
-        try:
-            saved_admin_sig = await get_db().admin_signatures.find_one({"type": "landlord_default"})
-            if saved_admin_sig and saved_admin_sig.get('image_data'):
-                config['saved_admin_signature'] = saved_admin_sig
-                logging.info("Including saved admin signature for PDF generation")
-        except Exception as e:
-            logging.warning(f"Could not fetch saved admin signature: {e}")
-
     # Look up tenant photo for inclusion in contract
     tenant_photo_url = None
     if contract.get('tenant_id'):
@@ -1292,15 +1288,8 @@ async def tenant_download_lease_pdf(lease_id: str, request: Request):
     if not (is_tenant or is_landlord or is_admin):
         raise HTTPException(status_code=403, detail="No tienes acceso a este contrato")
 
-    # Load company config + landlord signature so the PDF is identical to admin export
+    # Load company details; signature evidence comes from this contract only
     config = await db.rental_config.find_one({"type": "company"}) or {}
-    if not contract.get("admin_signature") or not contract.get("admin_signature", {}).get("image_data"):
-        try:
-            saved_admin_sig = await db.admin_signatures.find_one({"type": "landlord_default"})
-            if saved_admin_sig and saved_admin_sig.get("image_data"):
-                config["saved_admin_signature"] = saved_admin_sig
-        except Exception:
-            pass
 
     # Pull tenant photo if available
     tenant_photo_url = None
@@ -1463,6 +1452,12 @@ async def register_rental_payment(request: Request):
     if nmi_transaction:
         payment_doc['nmi_transaction'] = nmi_transaction
         payment_doc['customer_vault_id'] = vault_id
+    elif is_paid:
+        confirmation = manual_confirmation({}, payment_doc, {**data, 'status': target_status}, user, now)
+        payment_doc['manual_confirmation_history'] = [confirmation]
+        payment_doc['payment_date_precision'] = (
+            'date' if len(str(data.get('payment_date') or '')) == 10 else 'datetime'
+        )
 
     result = await get_db().rental_payments.insert_one(payment_doc)
 
@@ -1474,6 +1469,45 @@ async def register_rental_payment(request: Request):
         "amount": amount,
         "status": target_status,
     }
+
+
+@router.get('/admin/rental-payments/{payment_id}/document')
+async def admin_rental_payment_document(payment_id: str, request: Request):
+    """Admin-only printable document; GET never changes payment state."""
+    await auth_admin(request)
+    if not ObjectId.is_valid(payment_id):
+        raise HTTPException(400, 'Referencia de factura inválida.')
+    payment = await get_db().rental_payments.find_one({'_id': ObjectId(payment_id)})
+    if not payment or payment.get('record_type') == 'checkout_attempt' or payment.get('invoice_id'):
+        raise HTTPException(404, 'Factura no encontrada.')
+    from rental_pdf_service import generate_rental_receipt_pdf, DEFAULT_COMPANY
+    from rental.invoice_document import render_invoice_document
+    contract_id = str(payment.get('contract_id') or '')
+    tenant_id = str(payment.get('tenant_id') or '')
+    contract = (await get_db().rental_contracts.find_one({'_id': ObjectId(contract_id)})) if ObjectId.is_valid(contract_id) else None
+    tenant = (await get_db().tenants.find_one({'_id': ObjectId(tenant_id)})) if ObjectId.is_valid(tenant_id) else None
+    if payment.get('status') in ('paid', 'completed') or payment.get('paid') is True:
+        document = generate_rental_receipt_pdf(payment, contract=contract, tenant=tenant)
+        prefix = 'Recibo'
+    else:
+        if payment.get('status') not in ('pending', 'late', 'partial'):
+            raise HTTPException(409, 'Esta factura no está disponible para cobro.')
+        amount = payment_money(payment.get('amount', 0), 'amount')
+        late = payment_money(payment.get('late_fee', 0), 'late_fee')
+        received = payment_money(payment.get('total_paid', 0), 'total_paid')
+        if received:
+            raise HTTPException(409, 'Revisa el abono parcial antes de emitir el documento de cobro.')
+        total = payment_money(payment.get('total_due', amount + late), 'total_due')
+        if total <= 0 or round(amount + late, 2) != total:
+            raise HTTPException(409, 'El importe no coincide con el desglose de la factura.')
+        document = render_invoice_document(payment, company=DEFAULT_COMPANY,
+            tenant_name=payment.get('tenant_name') or (tenant or {}).get('name', ''), tenant_email=payment.get('tenant_email') or (tenant or {}).get('email', ''),
+            property_address=payment.get('property_address', ''), contract_number=payment.get('contract_number') or (contract or {}).get('contract_number', ''),
+            period=payment.get('period') or f"{payment.get('period_month', '')} {payment.get('period_year', '')}",
+            amount=amount, late_fee=late, total=total, paid=False,
+            date=str(payment.get('due_date') or '')[:10])
+        prefix = 'Factura'
+    return {'success': True, 'pdf_base64': document, 'filename': f'{prefix}_{payment_id}.pdf'}
 
 
 @router.get('/admin/rental-payments')
@@ -1542,6 +1576,8 @@ async def list_rental_payments(request: Request):
             pass
 
     if search:
+        from rental.invoice_document import parse_invoice_reference
+        scanned_id = parse_invoice_reference(search)
         # Case-insensitive partial match across common text fields
         import re as _re
         escaped = _re.escape(search)
@@ -1551,6 +1587,8 @@ async def list_rental_payments(request: Request):
             {'property_address': regex},
             {'receipt_number': regex},
         ]
+        if scanned_id:
+            text_or = [{'_id': ObjectId(scanned_id)}]
         if '$or' in query:
             # Combine with year filter using $and
             query = {'$and': [{'$or': query.pop('$or')}, {'$or': text_or}], **query}
@@ -1585,7 +1623,7 @@ async def list_rental_payments(request: Request):
             ]}},
             'total_completed': {'$sum': {'$cond': [
                 {'$in': [{'$ifNull': ['$status', '']}, ['completed', 'paid']]},
-                {'$add': [{'$ifNull': ['$amount', 0]}, {'$ifNull': ['$late_fee', 0]}]},
+                {'$ifNull': ['$total_paid', {'$ifNull': ['$amount', 0]}]},
                 0,
             ]}},
             'total_pending': {'$sum': {'$cond': [
@@ -1640,9 +1678,24 @@ async def update_rental_payment(payment_id: str, request: Request):
     user = await auth_admin(request)
     data = await request.json()
 
+    if not ObjectId.is_valid(payment_id):
+        raise HTTPException(400, 'ID de pago inválido')
     existing = await get_db().rental_payments.find_one({"_id": ObjectId(payment_id)})
     if not existing:
         raise HTTPException(status_code=404, detail="Pago no encontrado")
+
+    if data.get('confirm_unpaid') is True:
+        if existing.get('paid') is True or existing.get('status') in ('paid', 'completed'):
+            raise HTTPException(409, 'Esta factura ya está pagada. No registres otro cobro.')
+        attempt = existing.get('charge_attempt') or {}
+        if attempt.get('status') in ('processing', 'pending', 'unknown', 'review_required'):
+            raise HTTPException(409, 'Revisa el intento electrónico antes de recibir otro pago.')
+        if data.get('total_paid') is None or not data.get('payment_method'):
+            raise HTTPException(400, 'Indica el importe recibido y el método de pago.')
+        try:
+            datetime.strptime(str(data.get('payment_date', '')), '%Y-%m-%d')
+        except ValueError:
+            raise HTTPException(400, 'Fecha de pago inválida. Usa AAAA-MM-DD.')
 
     now = datetime.utcnow()
     update_fields = {"updated_at": now}
@@ -1654,10 +1707,7 @@ async def update_rental_payment(payment_id: str, request: Request):
 
     for f in float_fields:
         if f in data:
-            try:
-                update_fields[f] = float(data[f] or 0)
-            except (TypeError, ValueError):
-                pass
+            update_fields[f] = payment_money(data[f], f)
     for f in str_fields:
         if f in data:
             update_fields[f] = str(data[f] or "")
@@ -1677,30 +1727,41 @@ async def update_rental_payment(payment_id: str, request: Request):
                         update_fields[f] = datetime.fromisoformat(v.replace("Z", "+00:00"))
                     else:
                         update_fields[f] = datetime.strptime(v, "%Y-%m-%d")
+                    if f == 'payment_date':
+                        update_fields['payment_date_precision'] = 'date' if len(v) == 10 else 'datetime'
                 else:
                     update_fields[f] = v
             except Exception:
-                pass
+                raise HTTPException(400, f'Fecha inválida: {f}')
 
+    confirmation_event = manual_confirmation(existing, update_fields, data, user, now)
     # Auto-set paid flag based on status
     new_status = update_fields.get("status", existing.get("status", "pending")).lower()
     if new_status in ("completed", "paid"):
         update_fields["paid"] = True
         if not update_fields.get("payment_date") and not existing.get("payment_date"):
             update_fields["payment_date"] = now
+            update_fields['payment_date_precision'] = 'datetime'
         # Auto-assign receipt number if missing
         if not (update_fields.get("receipt_number") or existing.get("receipt_number")):
             pay_count = await get_db().rental_payments.count_documents({
                 "status": {"$in": ["completed", "paid"]}
             })
             update_fields["receipt_number"] = f"REC-{now.year}-{str(pay_count + 1).zfill(4)}"
-    elif new_status in ("pending", "late", "cancelled"):
+    elif new_status in ("pending", "late", "partial", "cancelled"):
         update_fields["paid"] = False
 
-    await get_db().rental_payments.update_one(
-        {"_id": ObjectId(payment_id)},
-        {"$set": update_fields}
-    )
+    # Prevent a manual edit from overwriting a concurrent provider settlement.
+    query = {'_id': existing['_id']}
+    for field in ('updated_at', 'status', 'paid', 'amount', 'late_fee',
+                  'total_due', 'total_paid', 'charge_attempt'):
+        query[field] = existing[field] if field in existing else {'$exists': False}
+    mutation = {'$set': update_fields}
+    if confirmation_event:
+        mutation['$push'] = {'manual_confirmation_history': confirmation_event}
+    result = await get_db().rental_payments.update_one(query, mutation)
+    if result.matched_count != 1:
+        raise HTTPException(409, 'El pago cambió durante la confirmación. Actualiza y revisa sus datos.')
 
     updated = await get_db().rental_payments.find_one({"_id": ObjectId(payment_id)})
     return {"success": True, "payment": serialize(updated)}
@@ -1708,15 +1769,69 @@ async def update_rental_payment(payment_id: str, request: Request):
 
 @router.delete('/admin/rental-payments/{payment_id}')
 async def delete_rental_payment(payment_id: str, request: Request):
-    """Delete a rental payment"""
-    user = await auth_admin(request)
+    """Hard-delete only a clean unpaid invoice.
 
-    existing = await get_db().rental_payments.find_one({"_id": ObjectId(payment_id)})
+    Paid/partially-paid/provider-linked records are financial evidence and must
+    remain in the ledger. Corrections to those records use cancellation,
+    reconciliation or explicit adjustment workflows instead of deletion.
+    """
+    user = await auth_admin(request)
+    db = get_db()
+
+    existing = await db.rental_payments.find_one({"_id": ObjectId(payment_id)})
     if not existing:
         raise HTTPException(status_code=404, detail="Pago no encontrado")
 
-    await get_db().rental_payments.delete_one({"_id": ObjectId(payment_id)})
-    return {"success": True, "message": "Pago eliminado exitosamente"}
+    status = str(existing.get("status") or "").lower()
+    total_paid = float(existing.get("total_paid") or 0)
+    protected = (
+        existing.get("paid") is True
+        or status in {"paid", "completed", "partial"}
+        or total_paid > 0
+        or bool(existing.get("receipt_number"))
+        or bool(existing.get("reference_number"))
+        or bool(existing.get("transaction_id"))
+        or bool(existing.get("charge_attempt"))
+        or bool(existing.get("manual_confirmation_history"))
+        or bool(existing.get("confirmation_source"))
+        or existing.get("record_type") == "checkout_attempt"
+        or bool(existing.get("invoice_id"))
+    )
+    if protected:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Este registro contiene evidencia financiera y no se puede eliminar. "
+                "Usa cancelación, conciliación o un ajuste contable."
+            ),
+        )
+    if status not in {"pending", "late", "cancelled", ""}:
+        raise HTTPException(
+            status_code=409,
+            detail="Solo se puede eliminar una factura sin pago ni evidencia financiera.",
+        )
+
+    result = await db.rental_payments.delete_one({
+        "_id": ObjectId(payment_id),
+        "paid": {"$ne": True},
+        "$or": [{"total_paid": {"$exists": False}}, {"total_paid": {"$lte": 0}}],
+    })
+    if result.deleted_count != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="La factura cambió antes de eliminarse. Actualiza y revisa su estado.",
+        )
+
+    from rental.security import audit_log
+    await audit_log(
+        admin_user_id=user.get("_id", user.get("id", "")),
+        action="unpaid_invoice_deleted",
+        resource_type="rental_payment",
+        resource_id=payment_id,
+        request=request,
+        metadata={"previous_status": status},
+    )
+    return {"success": True, "message": "Factura sin pago eliminada exitosamente"}
 
 
 @router.post('/admin/rental-payments/generate-monthly')
@@ -2839,6 +2954,11 @@ async def get_rental_config(request: Request):
         }
     else:
         config = serialize(config)
+        # Legacy Stripe credentials may still exist for compatibility with old
+        # flows, but the general Settings endpoint must never return them.
+        if config.get("stripe_secret_key"):
+            config["stripe_secret_key_masked"] = "••••" + str(config["stripe_secret_key"])[-4:]
+        config.pop("stripe_secret_key", None)
 
     return {"success": True, "config": config}
 
@@ -2854,9 +2974,9 @@ async def update_rental_config(request: Request):
         'name', 'address', 'phone', 'email', 'website', 'state', 'county',
         'legal_name', 'ein', 'business_hours', 'description',
         'facebook_url', 'instagram_url', 'tiktok_url', 'internal_notes', 'dnc_pin',
-        'late_fee_default', 'grace_days_default',
-        'lease_clauses', 'pet_defaults', 'notices',
-        'stripe_secret_key', 'stripe_publishable_key', 'stripe_enabled',
+        'late_fee_default', 'grace_days_default', 'default_deposit',
+        'lease_clauses', 'pet_defaults', 'notices', 'notifications',
+        # Processor credentials are managed only through /admin/payment-processors.
         'payment_methods',
         'commission_rate', 'connect_enabled',
     ]
@@ -3116,7 +3236,7 @@ async def upload_property_photo(property_id: str, request: Request):
         {"$push": {"photos": storage_path}}
     )
 
-    return {"success": True, "message": "Foto subida exitosamente", "photo": photo_info}
+    return {"success": True, "message": "Foto subida exitosamente", "photo": {k: v for k, v in photo_info.items() if k != "base64_data"}}
 
 
 @router.get('/admin/properties/{property_id}/photos')
@@ -3127,7 +3247,7 @@ async def list_property_photos(property_id: str, request: Request):
         {"property_id": property_id, "is_deleted": {"$ne": True}}
     ).sort("uploaded_at", -1).to_list(100)
     
-    result_photos = [serialize(p) for p in photos]
+    result_photos = [serialize({k: v for k, v in p.items() if k != "base64_data"}) for p in photos]
 
     # Merge legacy entries from property.photos array not tracked in property_photos
     prop = await get_db().properties.find_one({"_id": ObjectId(property_id)})
@@ -3448,6 +3568,3 @@ async def update_property_location(property_id: str, request: Request):
     )
 
     return {"success": True, "message": "Ubicación actualizada"}
-
-
-

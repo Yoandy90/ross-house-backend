@@ -258,7 +258,7 @@ async def generate_post_variations(db, intent: str, property_id: str = None,
         f"Genera {n} variaciones y devuelve el JSON."
     )
 
-    from emergentintegrations.llm.chat import LlmChat, UserMessage
+    from missilya_sdk.compat.emergent import LlmChat, UserMessage
     chat = LlmChat(
         api_key=api_key,
         session_id=f"social_gen_{uuid4()}",

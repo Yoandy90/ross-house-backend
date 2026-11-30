@@ -1,0 +1,55 @@
+name: Maintenance Worker Dashboard
+
+on:
+  pull_request:
+    branches: [staging]
+    paths:
+      - 'rental/tenant_router.py'
+      - 'rental/maintenance_workflow.py'
+      - 'rental/security_email.py'
+      - 'tests/test_maintenance_receipt_email.py'
+      - 'tests/test_admin_maintenance_listing.py'
+      - 'rental/maintenance_technician_router.py'
+      - 'rental/maintenance_dispatch_security_router.py'
+      - 'rental/maintenance_ownership_security_router.py'
+      - 'rental/service_providers_router.py'
+      - 'rental/auth_router.py'
+      - 'rental/tax_1099_router.py'
+      - 'rental/reports_router.py'
+      - 'tests/test_maintenance_technician_dashboard.py'
+      - 'tests/test_public_contractor_registration.py'
+      - 'tests/test_w9_secure_onboarding.py'
+      - 'server.py'
+      - '.github/workflows/maintenance-worker-dashboard.yml'
+  push:
+    branches: [staging]
+    paths:
+      - 'rental/tenant_router.py'
+      - 'rental/maintenance_workflow.py'
+      - 'rental/security_email.py'
+      - 'tests/test_maintenance_receipt_email.py'
+      - 'tests/test_admin_maintenance_listing.py'
+      - 'rental/maintenance_technician_router.py'
+      - 'rental/maintenance_dispatch_security_router.py'
+      - 'rental/maintenance_ownership_security_router.py'
+      - 'rental/service_providers_router.py'
+      - 'rental/auth_router.py'
+      - 'rental/tax_1099_router.py'
+      - 'rental/reports_router.py'
+      - 'tests/test_maintenance_technician_dashboard.py'
+      - 'tests/test_public_contractor_registration.py'
+      - 'tests/test_w9_secure_onboarding.py'
+      - 'server.py'
+      - '.github/workflows/maintenance-worker-dashboard.yml'
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt pytest pytest-asyncio mongomock-motor
+      - run: PYTHONPATH=. python -m pytest -q tests/test_admin_maintenance_listing.py tests/test_admin_nav_maintenance.py tests/test_maintenance_technician_dashboard.py tests/test_public_contractor_registration.py tests/test_w9_secure_onboarding.py tests/test_maintenance_tenant_integrity.py tests/test_maintenance_receipt_email.py

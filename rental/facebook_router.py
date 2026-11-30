@@ -519,7 +519,7 @@ async def _llm_json(system: str, prompt: str):
     if not api_key:
         return None
     try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage
         chat = LlmChat(api_key=api_key, session_id=f"fbc-{secrets.token_hex(6)}",
                        system_message=system).with_model("anthropic", "claude-sonnet-4-5-20250929")
         result = await chat.send_message(UserMessage(text=prompt))
@@ -613,7 +613,7 @@ async def fb_ai_image(payload: AIImagePayload, request: Request):
     if not api_key:
         raise HTTPException(status_code=503, detail="EMERGENT_LLM_KEY no configurada")
     try:
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        from missilya_sdk.compat.emergent import LlmChat, UserMessage
         chat = LlmChat(api_key=api_key, session_id=f"fbimg-{secrets.token_hex(6)}",
                        system_message="You are a professional real estate social media image generator.")
         chat.with_model("gemini", "gemini-3.1-flash-image-preview").with_params(modalities=["image", "text"])
@@ -710,7 +710,7 @@ async def _generate_ai_reply(text: str, author: str = "Usuario", context: str = 
     api_key = os.environ.get("EMERGENT_LLM_KEY")
     if api_key:
         try:
-            from emergentintegrations.llm.chat import LlmChat, UserMessage
+            from missilya_sdk.compat.emergent import LlmChat, UserMessage
             chat = LlmChat(api_key=api_key, session_id=f"fb-{secrets.token_hex(6)}",
                            system_message=FB_AI_SYSTEM).with_model("anthropic", "claude-sonnet-4-5-20250929")
             result = await chat.send_message(UserMessage(text=prompt))

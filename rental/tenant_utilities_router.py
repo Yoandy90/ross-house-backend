@@ -357,7 +357,7 @@ If you cannot extract a field, use null. Always return valid JSON only."""
         tmp_path = tmp.name
 
         try:
-            from emergentintegrations.llm.chat import LlmChat, UserMessage, FileContentWithMimeType  # type: ignore
+            from missilya_sdk.compat.emergent import LlmChat, UserMessage, FileContentWithMimeType  # type: ignore
         except Exception as ie:
             logger.error(f"emergentintegrations not available: {ie}")
             raise HTTPException(status_code=503, detail="AI Vision no disponible (emergentintegrations missing)")
