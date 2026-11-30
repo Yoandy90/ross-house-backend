@@ -381,6 +381,10 @@ import os
 _ENV = os.environ.get("ENVIRONMENT", "").lower()
 _IS_DEV = _ENV in ("development", "dev", "local")
 
+# Admin website session cookie -> Authorization header (rental/admin_cookie_session.py)
+from rental.admin_cookie_session import AdminCookieAuthMiddleware
+app.add_middleware(AdminCookieAuthMiddleware)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"] if _IS_DEV else ALLOWED_ORIGINS,
@@ -452,6 +456,9 @@ try:
     from rental.vault_router import router as vault_router
     from rental.payment_links_router import router as payment_links_router
     from rental.vault_cards_router import router as vault_cards_router
+    from rental.feature_flags import router as feature_flags_router
+    from rental.tenant_selection import router as tenant_selection_router
+    from rental.tenant_inspections_router import router as tenant_inspections_router
     from rental.reports_router import router as reports_router
     from rental.syndication_router import router as syndication_router
     from rental.tenant_leads_router import router as tenant_leads_router
@@ -528,6 +535,9 @@ try:
     app.include_router(vault_router, prefix="/api")
     app.include_router(payment_links_router, prefix="/api")
     app.include_router(vault_cards_router, prefix="/api")
+    app.include_router(feature_flags_router, prefix="/api")
+    app.include_router(tenant_selection_router, prefix="/api")
+    app.include_router(tenant_inspections_router, prefix="/api")
     app.include_router(reports_router, prefix="/api")
     app.include_router(syndication_router, prefix="/api")
     app.include_router(tenant_leads_router, prefix="/api")

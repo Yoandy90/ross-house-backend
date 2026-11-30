@@ -44,7 +44,9 @@ from typing import Optional
 import bcrypt
 import jwt
 from bson import ObjectId
-from fastapi import APIRouter, HTTPException, Request, Depends
+from fastapi import APIRouter, HTTPException, Request, Depends, Response
+
+from rental.admin_cookie_session import finish_admin_login
 from dotenv import load_dotenv
 
 from rental.shared import (
@@ -242,7 +244,7 @@ async def _send_otp_sms(to_phone: str, code: str) -> bool:
 # STEP 1 — credentials + (maybe) trigger OTP
 # ═══════════════════════════════════════════════════════════════════════════
 @router.post("/admin/auth/login-step1")
-async def admin_login_step1(request: Request):
+async def admin_login_step1(request: Request, response: Response):
     body = await request.json()
     email = (body.get("email") or "").strip().lower()
     password = (body.get("password") or "").strip()
@@ -307,11 +309,11 @@ async def admin_login_step1(request: Request):
         await audit_log(admin_user_id=user_id, action="admin_login",
                         resource_type="auth", result="success_2fa_disabled",
                         request=request)
-        return {
+        return finish_admin_login(request, response, {
             "step": "complete",
             "token": token,
             "user": _serialize_user(user),
-        }
+        })
 
     # ── Skip 2FA if device is trusted. ──
     if trusted_device_id:
@@ -327,12 +329,12 @@ async def admin_login_step1(request: Request):
                           "last_ip": (request.client.host if request.client else None)}},
             )
             token = await create_session_token(user_id, email, "admin", request)
-            return {
+            return finish_admin_login(request, response, {
                 "step": "complete",
                 "token": token,
                 "user": _serialize_user(user),
                 "trusted_device_id": trusted_device_id,
-            }
+            })
 
     # ── Build OTP challenge ──
     channel = settings.get("channel", "email")
@@ -341,7 +343,7 @@ async def admin_login_step1(request: Request):
         # Fallback to email if no phone on file.
         channel = "email"
 
-    code = f"{random.randint(0, 999999):06d}"
+    code = f"{secrets.randbelow(1_000_000):06d}"
     code_hash = bcrypt.hashpw(code.encode(), bcrypt.gensalt()).decode()
     challenge_id = secrets.token_urlsafe(CHALLENGE_ID_BYTES)
     now = _now_utc()
@@ -390,7 +392,7 @@ async def admin_login_step1(request: Request):
 # STEP 2 — verify OTP, emit token
 # ═══════════════════════════════════════════════════════════════════════════
 @router.post("/admin/auth/login-step2")
-async def admin_login_step2(request: Request):
+async def admin_login_step2(request: Request, response: Response):
     body = await request.json()
     challenge_id = (body.get("challenge_id") or "").strip()
     code = (body.get("code") or "").strip().replace(" ", "")
@@ -457,13 +459,21 @@ async def admin_login_step2(request: Request):
 
     logger.info(f"[admin-2fa] {user.get('email')} verified successfully")
 
-    return {
+    return finish_admin_login(request, response, {
         "step": "complete",
         "token": token,
         "user": _serialize_user(user),
         "trusted_device_id": trusted_device_id,
         "trusted_device_days": TRUSTED_DEVICE_DAYS if trusted_device_id else 0,
-    }
+    })
+
+
+@router.get("/admin/auth/session")
+async def admin_current_session(request: Request):
+    """Who is signed in. The admin website calls this on load: its session
+    lives in an httpOnly cookie that JavaScript cannot read."""
+    user = await auth_admin(request)
+    return {"success": True, "user": _serialize_user(user)}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -489,7 +499,7 @@ async def admin_login_resend(request: Request):
         raise HTTPException(status_code=429, detail=f"Espera {OTP_RESEND_MIN_SECONDS} segundos antes de reenviar.")
 
     # Generate new code, replace hash.
-    code = f"{random.randint(0, 999999):06d}"
+    code = f"{secrets.randbelow(1_000_000):06d}"
     new_hash = bcrypt.hashpw(code.encode(), bcrypt.gensalt()).decode()
     await db.admin_otp_challenges.update_one(
         {"_id": ch["_id"]},

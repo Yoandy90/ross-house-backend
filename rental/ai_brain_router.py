@@ -16,6 +16,7 @@ Architecture:
 from __future__ import annotations
 
 import os
+import hmac
 import json
 import logging
 from datetime import datetime, timezone, timedelta
@@ -658,7 +659,7 @@ async def send_daily_briefing(body: BriefingRequest = Body(default=BriefingReque
 @router.post("/briefing/run-cron")
 async def briefing_cron_endpoint(db=Depends(get_db), secret: str = Body(..., embed=True)):
     expected = os.environ.get("AI_BRIEFING_CRON_SECRET")
-    if not expected or secret != expected:
+    if not expected or not hmac.compare_digest(str(secret), expected):
         raise HTTPException(401, "Invalid cron secret")
     return await _generate_and_send_briefing(db, recipient=None)
 

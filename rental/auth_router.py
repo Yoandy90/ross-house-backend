@@ -3,6 +3,7 @@ Rental Auth Router
 ===================
 """
 import logging
+import secrets
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List
@@ -193,6 +194,11 @@ async def marketplace_register(request: Request):
     if role == "tenant":
         role = "guest"
 
+    # Landlord (third-party owner) sign-up stays closed until property
+    # management is switched on in the admin panel (requires a TREC license).
+    from rental.feature_flags import assert_role_allowed
+    await assert_role_allowed(role)
+
     # Check if email already exists
     existing = await get_db().app_users.find_one({"email": email})
     if existing:
@@ -327,6 +333,8 @@ async def marketplace_login(request: Request):
     # Issuing an admin token here would bypass the OTP entirely.
     if role == "admin":
         raise HTTPException(status_code=403, detail="admin_2fa_required")
+    from rental.feature_flags import assert_role_allowed
+    await assert_role_allowed(role)
 
     token = await create_session_token(user_id, email, role, request)
 
@@ -377,7 +385,7 @@ async def forgot_password(request: Request):
     if not phone:
         raise HTTPException(status_code=400, detail="No hay teléfono asociado a esta cuenta")
 
-    code = str(random.randint(100000, 999999))
+    code = str(100000 + secrets.randbelow(900000))
     expires = datetime.utcnow() + timedelta(minutes=10)
 
     await get_db().password_resets.update_one(
@@ -581,7 +589,7 @@ async def rental_phone_send_otp(request: Request):
     if recent_otps >= 5:
         raise HTTPException(status_code=429, detail='Demasiados intentos. Espera 10 minutos.')
     
-    code = f'{random.randint(100000, 999999)}'
+    code = f'{100000 + secrets.randbelow(900000)}'
     now = datetime.utcnow()
     expires_at = now + timedelta(minutes=5)
 

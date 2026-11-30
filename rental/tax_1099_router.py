@@ -20,6 +20,7 @@ from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from rental.shared import get_db, auth_admin
+from rental.pii_crypto import decrypt_field, encrypt_field
 
 try:
     from zoneinfo import ZoneInfo
@@ -46,6 +47,11 @@ DEFAULT_PAYER = {
 async def _get_payer() -> dict:
     doc = await get_db().app_settings.find_one({"_id": "tax_1099"}) or {}
     return {**DEFAULT_PAYER, **{k: v for k, v in doc.items() if k != "_id"}}
+
+
+def _w9_tin(w9: dict) -> str:
+    """The W-9 TIN in clear text (stored encrypted; older records plaintext)."""
+    return decrypt_field((w9 or {}).get("tin", ""))
 
 
 def _mask_tin(tin: str) -> str:
@@ -101,7 +107,7 @@ async def summary_1099(request: Request, year: int = 0):
             "w9": {**{k: w9.get(k, "") for k in
                       ("legal_name", "business_name", "tax_classification",
                        "tin_type", "address", "city", "state", "zip")},
-                   "tin_masked": _mask_tin(w9.get("tin", ""))},
+                   "tin_masked": _mask_tin(_w9_tin(w9))},
         })
     rows.sort(key=lambda r: -r["reportable"])
     payer = await _get_payer()
@@ -147,7 +153,7 @@ async def save_w9(provider_id: str, request: Request):
         tin = str(data["tin"]).replace("-", "").replace(" ", "")
         if tin and not (tin.isdigit() and len(tin) == 9):
             raise HTTPException(status_code=400, detail="TIN debe tener 9 dígitos")
-        w9["tin"] = tin
+        w9["tin"] = encrypt_field(tin)  # SSN/EIN encrypted at rest
     w9["updated_at"] = datetime.utcnow()
     await db.service_providers.update_one({"_id": provider_id}, {"$set": {"w9": w9}})
     return {"success": True}
@@ -182,7 +188,7 @@ def _build_1099_pdf(payer: dict, provider: dict, w9: dict, amount: float, year: 
         L + "f2_9[0]": payer.get("zip", ""),
         L + "f2_10[0]": payer.get("ein", ""),
         # RECIPIENT
-        L + "f2_11[0]": w9.get("tin", ""),
+        L + "f2_11[0]": _w9_tin(w9),
         L + "f2_12[0]": rec_name,
         L + "f2_13[0]": w9.get("address", ""),
         L + "f2_15[0]": w9.get("city", ""),
@@ -304,7 +310,7 @@ async def export_1099_csv(request: Request, year: int = 0):
             q(f"{payer.get('address')}, {payer.get('city')}, {payer.get('state')} {payer.get('zip')}"),
             str(year),
             q(w9.get("legal_name") or p.get("name", "")), q(w9.get("business_name", "")),
-            q(w9.get("tin_type", "")), q(w9.get("tin", "")),
+            q(w9.get("tin_type", "")), q(_w9_tin(w9)),
             q(w9.get("address", "")), q(w9.get("city", "")), q(w9.get("state", "")),
             q(w9.get("zip", "")),
             f"{t['reportable']:.2f}",
@@ -898,7 +904,7 @@ async def public_w9_submit(token: str, request: Request):
         "business_name": str(data.get("business_name", "")).strip(),
         "tax_classification": str(data.get("tax_classification", "individual")).strip(),
         "tin_type": tin_type if tin_type in ("ssn", "ein") else "ssn",
-        "tin": tin,
+        "tin": encrypt_field(tin),  # SSN/EIN encrypted at rest
         "address": address, "city": city, "state": state, "zip": zipc,
         "signature": str(data.get("signature", legal_name)).strip()[:80],
         "signed_at": datetime.utcnow(),

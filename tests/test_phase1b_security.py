@@ -153,9 +153,11 @@ def test_06_require_sid_flag_rejects_legacy(ctx):
         legacy = shared.create_marketplace_token(ctx["adm"], "adm1b@test.local", "admin")
         import jwt as pyjwt
         payload = pyjwt.decode(legacy, os.environ["TENANT_JWT_SECRET"], algorithms=["HS256"])
-        # sin flag → permitido
+        # grace period re-opened explicitly → permitido
+        os.environ["REQUIRE_SESSION_SID"] = "false"
         await shared._validate_session_claims(payload)
-        os.environ["REQUIRE_SESSION_SID"] = "true"
+        # default (unset) → rechazado
+        os.environ.pop("REQUIRE_SESSION_SID", None)
         try:
             try:
                 await shared._validate_session_claims(payload)

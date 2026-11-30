@@ -70,7 +70,8 @@ async def auth_admin(request: Request):
             return serialize(user)
 
     # ── Fallback: session-based auth (LEGACY user_sessions, tokens raw) ──
-    # Aislado detrás de ALLOW_LEGACY_USER_SESSIONS (default true = compatible).
+    # Aislado detrás de ALLOW_LEGACY_USER_SESSIONS (default false: nada crea ya
+    # user_sessions; poner "true" solo para reabrir temporalmente).
     # Fase B del rollout de Refresh Tokens lo apagará (false ⇒ solo sid moderno).
     from rental.refresh_tokens import legacy_user_sessions_allowed
     if not legacy_user_sessions_allowed():
@@ -187,11 +188,11 @@ async def _validate_session_claims(payload: dict) -> None:
     unexpired session owned by the same user."""
     sid = payload.get("sid")
     if not sid:
-        # P1B-5: legacy grace period. Set REQUIRE_SESSION_SID=true in Railway
-        # AFTER the cutoff (30 días post-deploy de Phase 1) to reject sid-less
-        # tokens. Until then legacy tokens remain valid to their natural exp.
+        # P1B-5: the 30-day grace period for sid-less tokens is over, so they
+        # are rejected by default (they cannot be revoked). Setting
+        # REQUIRE_SESSION_SID=false re-opens the grace period temporarily.
         from rental.auth_metrics import bump as _bump
-        if os.environ.get("REQUIRE_SESSION_SID", "").lower() == "true":
+        if os.environ.get("REQUIRE_SESSION_SID", "true").lower() != "false":
             await _bump("sidless_token_rejected")
             raise HTTPException(status_code=401, detail="session_invalid")
         await _bump("sidless_token_accepted")
@@ -241,6 +242,10 @@ async def auth_marketplace(request: Request):
                 raise HTTPException(status_code=401, detail="Usuario no encontrado")
             if user.get("status") == "deleted":
                 raise HTTPException(status_code=401, detail="account_deleted")
+            # Roles of modules switched off in the admin panel (landlord,
+            # investor) cannot use the platform until the switch is on.
+            from rental.feature_flags import assert_role_allowed
+            await assert_role_allowed(user.get("role", ""))
             return serialize(user)
 
         elif ptype == "tenant":

@@ -109,6 +109,7 @@ async def create_inspection(request: Request):
     document = {
         "property_id": str(prop["_id"]), "unit_id": unit_id,
         "property_name": str(prop.get("name") or prop.get("address") or ""),
+        "property_address": ", ".join(str(prop.get(k)) for k in ("address", "city", "state") if prop.get(k)),
         "tenant_id": str((contract or {}).get("tenant_id") or ""),
         "tenant_name": str((contract or {}).get("tenant_name") or ""),
         "type": inspection_type, "status": "pending",

@@ -3,6 +3,7 @@ Rental Tenant Router
 =====================
 """
 import logging
+import secrets
 import re
 from datetime import datetime, timedelta
 from typing import Optional, List
@@ -19,40 +20,8 @@ from rental.shared import (
 
 router = APIRouter()
 
-@router.post('/tenant/login')
-async def tenant_login(request: Request):
-    """Tenant login with email + phone number"""
-    body = await request.json()
-    email = body.get("email", "").strip().lower()
-    phone = body.get("phone", "").strip().replace("-", "").replace(" ", "").replace("(", "").replace(")", "")
-    
-    if not email or not phone:
-        raise HTTPException(status_code=400, detail="Email y teléfono son requeridos")
-    
-    # Find tenant by email
-    tenant = await get_db().tenants.find_one({"email": {"$regex": f"^{email}$", "$options": "i"}})
-    if not tenant:
-        raise HTTPException(status_code=401, detail="Credenciales inválidas")
-    
-    # Verify phone (last 4 digits or full match)
-    stored_phone = tenant.get("phone", "").replace("-", "").replace(" ", "").replace("(", "").replace(")", "")
-    if phone != stored_phone and phone != stored_phone[-4:]:
-        raise HTTPException(status_code=401, detail="Credenciales inválidas")
-    
-    tenant_id = str(tenant["_id"])
-    token = create_tenant_token(tenant_id, email)
-    
-    return {
-        "success": True,
-        "token": token,
-        "tenant": {
-            "id": tenant_id,
-            "name": tenant.get("name", ""),
-            "email": tenant.get("email", ""),
-            "tenant_number": tenant.get("tenant_number", ""),
-        }
-    }
-
+# /tenant/login was removed: email + phone (or its last four digits) is not a
+# credential. Tenants sign in with OTP or password (see auth_router).
 
 @router.post('/tenant/section8/declare')
 async def tenant_declare_section8(request: Request):
@@ -869,7 +838,7 @@ async def create_tenant(request: Request):
             if custom_password:
                 final_password = custom_password
             else:
-                final_password = ''.join(random.choices(string.ascii_letters + string.digits, k=10))
+                final_password = ''.join((secrets.choice(string.ascii_letters + string.digits) for _ in range(12)))
             generated_password = final_password
             from rental.auth_router import hash_password
             app_user = {
