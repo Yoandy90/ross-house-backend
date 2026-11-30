@@ -454,6 +454,7 @@ try:
     from rental.vault_cards_router import router as vault_cards_router
     from rental.feature_flags import router as feature_flags_router
     from rental.tenant_selection import router as tenant_selection_router
+    from rental.tenant_inspections_router import router as tenant_inspections_router
     from rental.reports_router import router as reports_router
     from rental.syndication_router import router as syndication_router
     from rental.tenant_leads_router import router as tenant_leads_router
@@ -532,6 +533,7 @@ try:
     app.include_router(vault_cards_router, prefix="/api")
     app.include_router(feature_flags_router, prefix="/api")
     app.include_router(tenant_selection_router, prefix="/api")
+    app.include_router(tenant_inspections_router, prefix="/api")
     app.include_router(reports_router, prefix="/api")
     app.include_router(syndication_router, prefix="/api")
     app.include_router(tenant_leads_router, prefix="/api")

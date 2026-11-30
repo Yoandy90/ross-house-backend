@@ -106,9 +106,17 @@ def build_inspection_pdf(inspection: Dict[str, Any]) -> bytes:
             pdf.showPage(); y = height - 54; pdf.setFont("Helvetica", 9)
         line("", str(room_name))
         items = room.get("items", []) if isinstance(room, dict) else []
-        for item in items[:50]:
-            if isinstance(item, dict):
-                line("  " + str(item.get("name") or "Item")[:60], item.get("condition"))
+        # Canonical shape (admin web + app): {item_name: {condition, notes}}.
+        # Older records used a list of {name, condition}.
+        if isinstance(items, dict):
+            pairs = [(name, it) for name, it in items.items() if isinstance(it, dict)]
+        else:
+            pairs = [(it.get("name") or "Item", it) for it in items if isinstance(it, dict)]
+        for name, item in pairs[:50]:
+            detail = str(item.get("condition") or "")
+            if item.get("notes"):
+                detail += f" — {str(item['notes'])[:80]}"
+            line("  " + str(name)[:60], detail)
 
     signatures = inspection.get("signatures") or {}
     for role in ("admin", "tenant"):
