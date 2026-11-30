@@ -6,6 +6,8 @@ def _base():
         "ENVIRONMENT": "production",
         "DB_NAME": "ross_house_production",
         "TENANT_JWT_SECRET": "A" * 64,
+        "VAULT_JWT_SECRET": "V" * 64,
+        "VAULT_ENCRYPTION_KEY": "configured",
         "REFRESH_TOKENS_ENABLED": "true",
         "ALLOW_LEGACY_USER_SESSIONS": "false",
         "REQUIRE_SESSION_SID": "true",
@@ -99,6 +101,7 @@ def _staging():
     return {
         "ENVIRONMENT": "staging", "DB_NAME": "ross_house_staging",
         "TENANT_JWT_SECRET": "S" * 64,
+        "VAULT_JWT_SECRET": "W" * 64,
         "VAULT_ENCRYPTION_KEY": "configured-without-exposing-value",
         "REFRESH_TOKENS_ENABLED": "true",
         "ALLOW_LEGACY_USER_SESSIONS": "false",

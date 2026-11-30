@@ -25,7 +25,9 @@ def test_dispatch_revalidates_canonical_ticket_ownership_and_active_provider():
     assert "_load_bound_maintenance_request(request_id)" in source
     assert '!= "active"' in source
     assert 'detail="maintenance_provider_not_active"' in source
-    assert '_DISPATCHABLE_STATUSES = {"pending", "in_progress"}' in source
+    # The order-tracking workflow dispatches from every open state, never from
+    # completed/cancelled tickets.
+    assert '_DISPATCHABLE_STATUSES = {"pending", "reviewing", "assigned", "in_progress", "waiting_parts"}' in source
     assert 'detail="maintenance_not_dispatchable"' in source
 
 
