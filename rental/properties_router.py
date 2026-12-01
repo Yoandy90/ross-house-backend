@@ -1830,6 +1830,9 @@ async def create_property(request: Request, background_tasks: BackgroundTasks):
         # ─── Property tax tracking (Moore County) ───
         "tax_account_id": str(data.get('tax_account_id', '') or '').strip(),
         "tax_annual_estimate": float(data.get('tax_annual_estimate') or 0),
+        # Demo records (e.g. the App Store review account) never reach the
+        # public site, listing feeds, newsletter or social posts.
+        "is_demo": data.get('is_demo') is True,
         "created_at": now,
         "updated_at": now,
         "created_by": user.get('email', 'admin'),
@@ -1839,7 +1842,7 @@ async def create_property(request: Request, background_tasks: BackgroundTasks):
     new_id = str(result.inserted_id)
 
     # Auto-announce to newsletter subscribers if published as available
-    if property_doc.get('status') == 'available':
+    if property_doc.get('status') == 'available' and not property_doc.get('is_demo'):
         from rental.newsletter_router import announce_property_available
         from rental.social_poster_router import auto_generate_property_post
         background_tasks.add_task(announce_property_available, new_id)

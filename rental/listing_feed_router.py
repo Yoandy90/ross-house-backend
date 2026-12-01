@@ -29,7 +29,9 @@ _ACTIVE_PROPERTY_FILTER = {
     "$or": [
         {"archived_at": {"$exists": False}},
         {"archived_at": None},
-    ]
+    ],
+    # Demo records (App Store review account) are never syndicated.
+    "is_demo": {"$ne": True},
 }
 
 
