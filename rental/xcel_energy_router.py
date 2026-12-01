@@ -4,13 +4,14 @@ Xcel Energy Green Button Connect (ESPI/NAESB) integration
 - Token storage + refresh per property connection
 - ESPI Atom/XML parsing (IntervalBlock + UsageSummary) into kWh readings
 - Usage endpoints for the admin dashboard (web + mobile)
-- Demo data fallback when no real data is available yet
+- Empty usage state (never invented numbers) until real data arrives
+- Customer tokens encrypted at rest with VAULT_ENCRYPTION_KEY
 - AI-powered saving tips (Emergent LLM key → Claude / GPT-4o)
 """
 import os
 import math
 import json
-import random
+import re
 import secrets
 import logging
 from datetime import datetime, timezone, timedelta, date
@@ -23,6 +24,7 @@ from fastapi.responses import HTMLResponse
 from bson import ObjectId
 
 from .shared import get_db, auth_admin, auth_tenant, auth_marketplace, serialize
+from .pii_crypto import encrypt_field, decrypt_field
 
 logger = logging.getLogger("xcel_energy")
 router = APIRouter()
@@ -95,6 +97,44 @@ def _is_allowed_xcel_url(url: str) -> bool:
 
 # In-memory cache of the client_credentials token (one per process is enough).
 _CLIENT_TOKEN_CACHE: dict = {"access_token": None, "expires_at": 0}
+
+
+_TOKEN_FIELDS = ("access_token", "refresh_token")
+
+
+def _seal_token(value):
+    """Encrypt an Xcel customer token for storage (VAULT_ENCRYPTION_KEY)."""
+    return encrypt_field(value) if value else None
+
+
+def _open_tokens(conn: dict) -> dict:
+    """Copy of a connection with readable tokens. Rows written before tokens
+    were encrypted are plaintext and are returned unchanged."""
+    opened = dict(conn)
+    for field in _TOKEN_FIELDS:
+        if opened.get(field):
+            opened[field] = decrypt_field(opened[field])
+    return opened
+
+
+def _redact_token_response(text: str) -> str:
+    """Token responses carry live credentials; keep them out of the audit log."""
+    if not text:
+        return text
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            for key in ("access_token", "refresh_token", "id_token", "registration_access_token"):
+                if key in data:
+                    data[key] = "[redacted]"
+            return json.dumps(data)[:2000]
+    except ValueError:
+        pass
+    return re.sub(
+        r'("?(?:access_token|refresh_token|id_token|registration_access_token)"?\s*[:=]\s*"?)[^"&,\s}]+',
+        r"\1[redacted]",
+        text,
+    )[:2000]
 
 
 def _is_configured() -> bool:
@@ -284,6 +324,7 @@ def extract_subscription_id(token_json: dict) -> str:
 async def _refresh_token_if_needed(conn: dict) -> dict:
     """Refresh the access token if it expires in <120s. Returns updated connection doc."""
     db = get_db()
+    conn = _open_tokens(conn)
     expires_at = conn.get("access_token_expires_at") or 0
     now = datetime.now(timezone.utc).timestamp()
     if conn.get("access_token") and now < expires_at - 120:
@@ -314,9 +355,13 @@ async def _refresh_token_if_needed(conn: dict) -> dict:
         raise HTTPException(status_code=502, detail="No se pudo renovar el token de Xcel; reautoriza la conexión")
 
     tj = resp.json()
-    update = {
+    plain = {
         "access_token": tj.get("access_token"),
         "refresh_token": tj.get("refresh_token") or refresh_token,
+    }
+    update = {
+        "access_token": _seal_token(plain["access_token"]),
+        "refresh_token": _seal_token(plain["refresh_token"]),
         "access_token_expires_at": now + int(tj.get("expires_in", 3600)),
         "status": "active",
         "last_error": None,
@@ -327,6 +372,7 @@ async def _refresh_token_if_needed(conn: dict) -> dict:
         update["subscription_id"] = new_sub
     await db.xcel_connections.update_one({"_id": conn["_id"]}, {"$set": update})
     conn.update(update)
+    conn.update(plain)
     return conn
 
 
@@ -601,8 +647,8 @@ async def xcel_manual_connection(request: Request):
     expires_in = int(data.get("expires_in") or 3600)
     doc = {
         "property_id": str(prop["_id"]),
-        "access_token": access_token,
-        "refresh_token": refresh_token or None,
+        "access_token": _seal_token(access_token),
+        "refresh_token": _seal_token(refresh_token),
         "access_token_expires_at": now.timestamp() + expires_in,
         "subscription_id": subscription_id or None,
         "customer_email": (data.get("customer_email") or "").strip() or None,
@@ -816,20 +862,16 @@ async def tenant_xcel_usage(request: Request, months: int = 6):
     """Return Green Button kWh usage data for the logged-in tenant's active property.
     Used by the mobile app to render the consumption dashboard inside 'Mis Servicios'.
 
-    When no real data is available yet (waiting for Xcel approval), returns a
-    realistic demo dataset so the UI can be visualized end-to-end. Real data
-    automatically replaces the demo once Green Button starts ingesting.
+    When there is no real Green Button data yet, returns an empty payload
+    (has_data=False) so the app shows its "connect Xcel" state. Tenants are
+    never shown invented consumption numbers.
     """
     user = await auth_marketplace(request)
     db = get_db()
 
     contract = await _find_active_contract_for_user(user)
     if not contract or not contract.get("property_id"):
-        # Return demo data even without an active contract so the user can preview
-        return _build_demo_usage_payload(
-            reason="no_active_contract",
-            message="Aún no tienes contrato activo; mostrando datos de demostración.",
-        )
+        return _empty_usage_payload(reason="no_active_contract")
 
     property_id = str(contract["property_id"])
     conn = await db.xcel_connections.find_one({"property_id": property_id})
@@ -888,17 +930,16 @@ async def tenant_xcel_usage(request: Request, months: int = 6):
     is_connected = bool(conn) and conn.get("status") == "active"
     has_data = len(monthly) > 0
 
-    # ─── If no real data yet, fall back to demo dataset ───
+    # ─── No real data yet: empty state, never invented numbers ───
     if not has_data:
-        demo = _build_demo_usage_payload(
-            reason="awaiting_xcel_data",
-            message="Esperando la primera sincronización de Xcel Green Button.",
+        return _empty_usage_payload(
+            reason="awaiting_xcel_data" if conn else "not_connected",
+            connected=is_connected,
+            status=conn.get("status") if conn else "not_connected",
+            property_id=property_id,
+            property_address=prop_address,
+            last_sync=conn.get("last_sync").isoformat() if conn and conn.get("last_sync") else None,
         )
-        demo["connected"] = is_connected
-        demo["status"] = conn.get("status") if conn else "not_connected"
-        demo["property_id"] = property_id
-        demo["property_address"] = prop_address
-        return demo
 
     # ─── Real data path: build day/week/month series ───
     daily_30d = _fill_daily_30d_from_map(daily_30d_map, now_utc)
@@ -932,31 +973,30 @@ async def tenant_xcel_usage(request: Request, months: int = 6):
 
 
 # ═══════════════════════════════════════════════════════════════
-# DEMO DATA GENERATOR (used while Xcel hasn't approved the SP yet
-# OR before the first data sync). Deterministic per-day for stability.
+# USAGE PAYLOAD HELPERS
 # ═══════════════════════════════════════════════════════════════
 
-def _seeded_random(seed_key: str) -> random.Random:
-    """Stable PRNG seeded by a string so the same day always returns the same kWh."""
-    h = abs(hash(seed_key)) % (2**32)
-    return random.Random(h)
-
-
-def _demo_kwh_for_day(d: date) -> float:
-    """Realistic daily consumption pattern for a residential property in TX panhandle.
-    Includes weekday vs weekend variation + monthly seasonality + noise."""
-    rng = _seeded_random(f"day-{d.isoformat()}")
-    # Base ~25 kWh/day, weekends +20%, summer (Jun-Aug) +35%, winter (Dec-Feb) +25%, fall/spring base
-    base = 25.0
-    if d.weekday() >= 5:  # Sat/Sun
-        base *= 1.20
-    if d.month in (6, 7, 8):
-        base *= 1.35
-    elif d.month in (12, 1, 2):
-        base *= 1.25
-    # Add ±15% noise
-    noise = (rng.random() - 0.5) * 0.30
-    return round(base * (1 + noise), 2)
+def _empty_usage_payload(reason: str, connected: bool = False, status: str = "not_connected",
+                         property_id=None, property_address=None, last_sync=None) -> dict:
+    """Usage response when the tenant has no real Green Button data."""
+    return {
+        "connected": connected,
+        "status": status,
+        "has_data": False,
+        "is_demo": False,
+        "reason": reason,
+        "last_sync": last_sync,
+        "property_id": property_id,
+        "property_address": property_address,
+        "monthly": [],
+        "daily_current_month": [],
+        "timeseries": {"daily_30d": [], "weekly_12w": [], "monthly_12m": []},
+        "current_month": datetime.now(timezone.utc).strftime("%Y-%m"),
+        "current_month_kwh": 0,
+        "prev_month_kwh": 0,
+        "delta_pct": None,
+        "billing_summaries": [],
+    }
 
 
 def _fill_daily_30d_from_map(existing: dict, now_utc: datetime) -> list:
@@ -970,7 +1010,7 @@ def _fill_daily_30d_from_map(existing: dict, now_utc: datetime) -> list:
 
 
 def _aggregate_to_weekly(daily: list, weeks: int = 12, anchor: datetime = None) -> list:
-    """Aggregate daily series into ISO weeks. Falls back to demo if empty."""
+    """Aggregate daily series into ISO weeks; empty input gives an empty list."""
     if not daily:
         return []
     anchor = anchor or datetime.now(timezone.utc)
@@ -1012,102 +1052,6 @@ def _aggregate_to_monthly(monthly_series: list, months: int = 12) -> list:
     return out
 
 
-def _build_demo_usage_payload(reason: str = "demo", message: str = "") -> dict:
-    """Generate a complete realistic demo payload for the consumption dashboard."""
-    now_utc = datetime.now(timezone.utc)
-    today = now_utc.date()
-
-    # 30 days of daily data
-    daily_30d = []
-    for i in range(29, -1, -1):
-        d = today - timedelta(days=i)
-        daily_30d.append({
-            "date": d.isoformat(),
-            "kwh": _demo_kwh_for_day(d),
-            "weekday": d.weekday(),
-        })
-
-    # 12 months of monthly data
-    monthly_12m = []
-    monthly_dict = {}
-    cur = today.replace(day=1)
-    for _ in range(12):
-        # Walk back 12 months
-        cur = (cur - timedelta(days=1)).replace(day=1)
-    cur = today.replace(day=1)
-    months_back = []
-    pointer = today.replace(day=1)
-    for _ in range(12):
-        months_back.append(pointer.strftime("%Y-%m"))
-        # previous month
-        first_of_prev = (pointer - timedelta(days=1)).replace(day=1)
-        pointer = first_of_prev
-    months_back.reverse()  # oldest → newest
-    month_labels = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic']
-    for ym in months_back:
-        y, m = ym.split("-")
-        y_i, m_i = int(y), int(m)
-        # Compute days in month
-        if m_i == 12:
-            next_first = date(y_i + 1, 1, 1)
-        else:
-            next_first = date(y_i, m_i + 1, 1)
-        first = date(y_i, m_i, 1)
-        days_in_month = (next_first - first).days
-        total = 0.0
-        for offset in range(days_in_month):
-            dd = first + timedelta(days=offset)
-            if dd <= today:
-                total += _demo_kwh_for_day(dd)
-        monthly_12m.append({
-            "month": ym,
-            "kwh": round(total, 2),
-            "label": month_labels[m_i - 1],
-        })
-        monthly_dict[ym] = round(total, 2)
-
-    # Weekly (last 12 weeks)
-    weekly_12w = _aggregate_to_weekly(daily_30d, weeks=12, anchor=now_utc)
-
-    current_month = today.strftime("%Y-%m")
-    prev_first = (today.replace(day=1) - timedelta(days=1)).replace(day=1)
-    prev_month = prev_first.strftime("%Y-%m")
-    current_kwh = monthly_dict.get(current_month, 0.0)
-    prev_kwh = monthly_dict.get(prev_month, 0.0)
-    delta_pct = round((current_kwh - prev_kwh) / prev_kwh * 100, 1) if prev_kwh else None
-
-    estimated_rate = 0.14
-    return {
-        "connected": False,
-        "status": "demo",
-        "has_data": True,  # We do have data — it's just demo
-        "is_demo": True,
-        "demo_reason": reason,
-        "demo_message": message or "Datos de demostración mientras Xcel aprueba tu cuenta.",
-        "last_sync": None,
-        "property_id": None,
-        "property_address": "309 W 13th St, Dumas, TX 79029 (demo)",
-        "monthly": [{"month": m["month"], "kwh": m["kwh"]} for m in monthly_12m[-6:]],
-        "daily_current_month": [d for d in daily_30d if d["date"].startswith(current_month)],
-        "timeseries": {
-            "daily_30d": daily_30d,
-            "weekly_12w": weekly_12w,
-            "monthly_12m": monthly_12m,
-        },
-        "current_month": current_month,
-        "current_month_kwh": round(current_kwh, 2),
-        "prev_month_kwh": round(prev_kwh, 2),
-        "delta_pct": delta_pct,
-        "estimated_rate_per_kwh": estimated_rate,
-        "estimated_current_cost": round(current_kwh * estimated_rate, 2),
-        "billing_summaries": [],
-    }
-
-
-# ═══════════════════════════════════════════════════════════════
-# AI SAVING TIPS (Emergent LLM Key → GPT-4o)
-# ═══════════════════════════════════════════════════════════════
-
 @router.get("/tenant/xcel/saving-tips")
 async def tenant_xcel_saving_tips(request: Request, refresh: bool = False):
     """Generate personalized energy-saving tips based on the tenant's
@@ -1120,7 +1064,7 @@ async def tenant_xcel_saving_tips(request: Request, refresh: bool = False):
     # Cache hit (24h)
     if not refresh:
         cached = await db.xcel_saving_tips_cache.find_one({"user_id": user_id})
-        if cached:
+        if cached and not cached.get("is_demo"):
             age = datetime.now(timezone.utc) - cached["generated_at"]
             if age < timedelta(hours=24):
                 return {
@@ -1130,14 +1074,13 @@ async def tenant_xcel_saving_tips(request: Request, refresh: bool = False):
                     "is_demo": cached.get("is_demo", False),
                 }
 
-    # Pull current usage payload (demo or real) to feed the LLM
+    # Real Green Button usage feeds the tips
     contract = await _find_active_contract_for_user(user)
     property_id = str(contract["property_id"]) if contract and contract.get("property_id") else None
 
     # Build a compact summary of the last 30 days + the last 6 months
     daily_kwh = []
     monthly_kwh = []
-    is_demo_data = False
 
     if property_id:
         now_utc = datetime.now(timezone.utc)
@@ -1157,12 +1100,14 @@ async def tenant_xcel_saving_tips(request: Request, refresh: bool = False):
         )[-6:]
 
     if not daily_kwh:
-        # Demo fallback
-        is_demo_data = True
-        today = datetime.now(timezone.utc).date()
-        for i in range(29, -1, -1):
-            d = today - timedelta(days=i)
-            daily_kwh.append({"d": d.isoformat(), "k": _demo_kwh_for_day(d)})
+        # No real consumption yet: no tips built on invented numbers.
+        return {
+            "tips": [],
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "cached": False,
+            "is_demo": False,
+            "has_data": False,
+        }
 
     # Compute simple insights to help the LLM be specific
     total_30d = round(sum(x["k"] for x in daily_kwh), 1)
@@ -1192,7 +1137,7 @@ async def tenant_xcel_saving_tips(request: Request, refresh: bool = False):
             "user_id": user_id,
             "tips": tips,
             "generated_at": datetime.now(timezone.utc),
-            "is_demo": is_demo_data,
+            "is_demo": False,
             "insights": insights,
         }},
         upsert=True,
@@ -1202,7 +1147,7 @@ async def tenant_xcel_saving_tips(request: Request, refresh: bool = False):
         "tips": tips,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "cached": False,
-        "is_demo": is_demo_data,
+        "is_demo": False,
     }
 
 
@@ -1403,7 +1348,7 @@ async def _exchange_code_and_save(code: str, state: str) -> tuple:
         "state_prefix": state[:12],
         "property_id": st.get("property_id"),
         "status_code": resp.status_code,
-        "response_body": resp.text[:2000],
+        "response_body": _redact_token_response(resp.text),
         "response_headers": dict(resp.headers),
         "at": datetime.now(timezone.utc),
     })
@@ -1426,8 +1371,8 @@ async def _exchange_code_and_save(code: str, state: str) -> tuple:
     now = datetime.now(timezone.utc)
     doc = {
         "property_id": st["property_id"],
-        "access_token": tj.get("access_token"),
-        "refresh_token": tj.get("refresh_token"),
+        "access_token": _seal_token(tj.get("access_token")),
+        "refresh_token": _seal_token(tj.get("refresh_token")),
         "access_token_expires_at": now_ts + int(tj.get("expires_in", 3600)),
         "subscription_id": extract_subscription_id(tj),
         "scope": tj.get("scope"),
