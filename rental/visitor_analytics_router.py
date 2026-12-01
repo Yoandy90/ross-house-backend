@@ -313,7 +313,7 @@ async def _send_new_country_alert(geo: Dict[str, Any], ip: str, ua: str) -> None
 
 
 def _client_ip(request: Request) -> str:
-    # Trust X-Forwarded-For (Railway/Vercel add it). Take first non-empty.
+    # Trust X-Forwarded-For (Railway adds it). Take first non-empty.
     xff = request.headers.get("x-forwarded-for") or request.headers.get("cf-connecting-ip")
     if xff:
         return xff.split(",")[0].strip()

@@ -47,7 +47,7 @@ def test_deployed_cors_is_exclusively_ross_house():
 
 def test_staging_cors_is_exact_and_never_leaks_to_production():
     staging_origin = (
-        "https://ross-house-rentals-git-staging-yoandyross-2350s-projects.vercel.app"
+        "https://ross-house-web-staging-staging.up.railway.app"
     )
     assert RENTALS_STAGING_CORS_ORIGINS == (staging_origin,)
     assert staging_origin in deployed_cors_origins({"ENVIRONMENT": "staging"})
