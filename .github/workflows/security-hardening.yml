@@ -36,6 +36,9 @@ jobs:
           tests/test_tenant_inspections.py
           tests/test_admin_cookie_session.py
           tests/test_security_hardening.py
+          tests/test_xcel_token_security.py
+          tests/test_xcel_energy.py
+          tests/test_xcel_greenbutton_fixes.py
 
   python-dependency-audit:
     runs-on: ubuntu-latest
