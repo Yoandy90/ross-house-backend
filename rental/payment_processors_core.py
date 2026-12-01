@@ -983,6 +983,9 @@ async def create_hosted_checkout(*, amount_cents: int, reference: str,
             "currency": "USD",
             "paymentMethod": payment_method if payment_method in ("cc", "ach", "cc-ach") else "cc-ach",
             "confirmationScreen": True,
+            # Fee Saver: the modal shows the card convenience fee before the
+            # tenant pays, and ACH stays available as the no-fee option.
+            "hasConvenienceFee": 1,
         }
         async with httpx.AsyncClient(timeout=20.0) as client:
             r = await client.post(f"{HELCIM_BASE}/helcim-pay/initialize",
@@ -1624,6 +1627,28 @@ def _parse_helcim_response(raw):
     return tx, supplied_hash
 
 
+# Helcim Fee Saver adds a card convenience fee (about 3%) on top of the rent.
+# Allow at most 4% + $1.00 above the expected amount, and only for cards.
+_FEE_SAVER_MAX_PCT = 0.04
+_FEE_SAVER_MAX_FIXED_CENTS = 100
+
+
+def _helcim_convenience_fee_cents(tx: dict, expected_cents: int, returned_cents: int):
+    """Fee in cents if the charged amount is valid, otherwise None.
+
+    The rent itself must be fully covered. A card charge may exceed it by the
+    Fee Saver convenience fee; ACH and anything else must match exactly.
+    """
+    if returned_cents == expected_cents:
+        return 0
+    is_card = bool(tx.get("cardToken") or tx.get("cardType") or tx.get("cardNumber"))
+    extra = returned_cents - expected_cents
+    limit = int(expected_cents * _FEE_SAVER_MAX_PCT) + _FEE_SAVER_MAX_FIXED_CENTS
+    if is_card and 0 < extra <= limit:
+        return extra
+    return None
+
+
 @router.post("/public/helcim-complete")
 async def helcim_complete(request: Request):
     """Valida la respuesta de HelcimPay con el hash (secretToken) y completa el pago."""
@@ -1713,7 +1738,8 @@ async def helcim_complete(request: Request):
         returned_cents = int(round(float(tx.get("amount", 0)) * 100))
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="Monto inválido")
-    if returned_cents != ses["amount_cents"] or (tx.get("currency") or "USD") != "USD":
+    fee_cents = _helcim_convenience_fee_cents(tx, ses["amount_cents"], returned_cents)
+    if fee_cents is None or (tx.get("currency") or "USD") != "USD":
         raise HTTPException(status_code=400, detail="Monto o moneda no coinciden")
 
     status = str(tx.get("status", "")).upper()
@@ -1728,6 +1754,7 @@ async def helcim_complete(request: Request):
     await get_db().helcim_checkout_sessions.update_one(
         {"_id": ses["_id"], "status": {"$ne": "paid"}},
         {"$set": {"status": new_status, "transaction_id": txn_id,
+                  "charged_cents": returned_cents, "convenience_fee_cents": fee_cents,
                   "helcim_transaction": tx, "updated_at": datetime.now(timezone.utc)}})
     logger.info("Helcim checkout %s → %s (tx %s)", ses["_id"], new_status, txn_id)
     if new_status == "paid":
