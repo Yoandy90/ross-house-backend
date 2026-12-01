@@ -13,9 +13,16 @@ from rental.shared import get_db
 router = APIRouter(tags=["property-visibility-security"])
 
 
+# Archived properties and demo records (App Store review account) are never public.
+_HIDDEN_FROM_PUBLIC = {"$or": [
+    {"archived_at": {"$exists": True, "$ne": None}},
+    {"is_demo": True},
+]}
+
+
 async def _archived_property_ids() -> set[str]:
     ids: set[str] = set()
-    cursor = get_db().properties.find({"archived_at": {"$exists": True, "$ne": None}}, {"_id": 1})
+    cursor = get_db().properties.find(_HIDDEN_FROM_PUBLIC, {"_id": 1})
     async for doc in cursor:
         ids.add(str(doc.get("_id") or ""))
     return ids
@@ -25,7 +32,7 @@ async def _raise_if_archived(property_id: str) -> None:
     if not ObjectId.is_valid(str(property_id or "")):
         return
     archived = await get_db().properties.find_one(
-        {"_id": ObjectId(property_id), "archived_at": {"$exists": True, "$ne": None}},
+        {"_id": ObjectId(property_id), **_HIDDEN_FROM_PUBLIC},
         {"_id": 1},
     )
     if archived:

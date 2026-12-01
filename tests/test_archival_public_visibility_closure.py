@@ -109,7 +109,8 @@ def test_available_listings_queries_only_unarchived_inventory(monkeypatch):
         "$or": [
             {"archived_at": {"$exists": False}},
             {"archived_at": None},
-        ]
+        ],
+        "is_demo": {"$ne": True},
     }
 
 
