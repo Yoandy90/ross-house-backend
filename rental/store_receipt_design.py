@@ -13,7 +13,7 @@ from reportlab.graphics.barcode import createBarcodeDrawing
 
 LOGO = Path(__file__).resolve().parent.parent / 'assets' / 'ross_house_logo.png'
 APP_SEAL = LOGO.with_name('ross_house_app_seal.png')
-STAGING_ORIGIN = 'https://ross-house-rentals-git-staging-yoandyross-2350s-projects.vercel.app'
+STAGING_ORIGIN = 'https://ross-house-web-staging-staging.up.railway.app'
 PRODUCTION_ORIGIN = 'https://www.rosshouserentals.com'
 
 

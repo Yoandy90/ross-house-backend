@@ -9,7 +9,7 @@ RENTALS_CORS_ORIGINS = (
     "https://www.rosshouserentals.com",
 )
 RENTALS_STAGING_CORS_ORIGINS = (
-    "https://ross-house-rentals-git-staging-yoandyross-2350s-projects.vercel.app",
+    "https://ross-house-web-staging-staging.up.railway.app",
 )
 _DATABASE_BY_ENVIRONMENT = {
     "production": "ross_house_production",

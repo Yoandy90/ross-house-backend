@@ -99,7 +99,7 @@ def generate_report():
     cover_data = [
         ['Plataformas', 'iOS App (TestFlight) • Web Admin Panel'],
         ['Backend', 'FastAPI + MongoDB Atlas (Railway)'],
-        ['Web Admin', 'Next.js 14 (Vercel)'],
+        ['Web Admin', 'Next.js 14 (Railway)'],
         ['App Móvil', 'Expo React Native (iOS/Android)'],
         ['Fecha', datetime.now().strftime('%d de %B, %Y')],
         ['Versión', 'v2.0 — Junio 2026'],
@@ -193,7 +193,7 @@ def generate_report():
     arch_data = [
         ['Capa', 'Tecnología', 'Hosting'],
         ['App Móvil', 'Expo React Native + TypeScript', 'TestFlight (iOS) / EAS Build'],
-        ['Panel Admin', 'Next.js 14 + TailwindCSS', 'Vercel'],
+        ['Panel Admin', 'Next.js 14 + TailwindCSS', 'Railway'],
         ['Backend API', 'FastAPI (Python 3.12)', 'Railway'],
         ['Base de Datos', 'MongoDB Atlas', 'AWS (Atlas Cloud)'],
         ['Almacenamiento', 'Emergent Object Storage', 'Cloud'],
@@ -379,7 +379,7 @@ def generate_report():
     elements.append(Paragraph("9. PANEL DE ADMINISTRACIÓN WEB", styles['SectionTitle']))
     elements.append(HRFlowable(width="100%", thickness=1, color=BRAND_RED))
     elements.append(Spacer(1, 8))
-    elements.append(Paragraph("URL: https://ross-house-rentals.vercel.app/admin", styles['Body']))
+    elements.append(Paragraph("URL: https://www.rosshouserentals.com/admin", styles['Body']))
     elements.append(Paragraph("Acceso exclusivo para el administrador. 20 módulos de gestión:", styles['Body']))
     elements.append(Spacer(1, 8))
 
@@ -454,7 +454,7 @@ def generate_report():
     security_items = [
         ("Autenticación", "JWT tokens con expiración, bcrypt para hash de contraseñas, OTP por SMS para verificación."),
         ("Autorización por Rol", "Cada endpoint verifica el rol del usuario. Inquilinos solo ven sus datos, propietarios solo sus propiedades."),
-        ("HTTPS Everywhere", "Todo el tráfico encriptado con TLS. Railway y Vercel proveen certificados SSL automáticos."),
+        ("HTTPS Everywhere", "Todo el tráfico encriptado con TLS. Railway provee certificados SSL automáticos."),
         ("Fotos de Identificación", "Dos fotos separadas: foto oficial (tomada en oficina con webcam) para contratos, foto de perfil (subida por el usuario). Cláusula legal de consentimiento fotográfico incluida en el contrato."),
         ("Datos Sensibles", "Contraseñas hasheadas con bcrypt. Tokens JWT con expiración. Datos financieros procesados por Stripe (PCI compliant)."),
         ("Eliminación de Cuenta", "Los usuarios pueden solicitar eliminación de su cuenta. Los datos se eliminan con confirmación de texto."),
