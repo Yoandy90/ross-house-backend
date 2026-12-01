@@ -1534,6 +1534,9 @@ font-size:29px;font-weight:900;letter-spacing:-2px}
 border-radius:999px;background:rgba(255,255,255,.05);color:#d6dae2;font-size:13px}
 .dot{width:8px;height:8px;border-radius:50%;background:#18c891;box-shadow:0 0 15px rgba(24,200,145,.8)}
 .note{margin-top:18px;color:#777f8f;font-size:11px;letter-spacing:.04em}
+html.in-app body{background:#17171a}
+html.in-app .mark,html.in-app .name,html.in-app .secure,html.in-app .note{display:none}
+html.in-app .brand{padding-top:18px}
 </style></head>
 <body><main class="brand" aria-live="polite">
   <div class="mark" aria-hidden="true">R</div>
@@ -1546,9 +1549,20 @@ border-radius:999px;background:rgba(255,255,255,.05);color:#d6dae2;font-size:13p
 var checkoutToken = __TOKEN__;
 var redirectUrl = __REDIRECT__;
 var state = document.getElementById('state');
+// Inside the app's native sheet: report state to the app (a hint only; the app
+// re-reads the authoritative session status from the API) and never navigate
+// to the custom-scheme redirect, which the embedded browser treats as an error.
+var nativeHost = !!(window.ReactNativeWebView && window.ReactNativeWebView.postMessage);
+if (nativeHost) document.documentElement.classList.add('in-app');
+function notifyApp(status) {
+  if (!nativeHost) return;
+  try { window.ReactNativeWebView.postMessage(JSON.stringify({type: 'rh-helcim', status: status})); } catch (e) {}
+}
 window.addEventListener('message', function(ev) {
   if (!ev.data || ev.data.eventName !== 'helcim-pay-js-' + checkoutToken) return;
+  if (ev.data.eventStatus === 'HIDE') { notifyApp('closed'); return; }
   if (ev.data.eventStatus === 'SUCCESS') {
+    notifyApp('confirming');
     state.textContent = 'Confirmando de forma segura…';
     var raw = typeof ev.data.eventMessage === 'string'
       ? ev.data.eventMessage : JSON.stringify(ev.data.eventMessage);
@@ -1563,10 +1577,12 @@ window.addEventListener('message', function(ev) {
            : (res.status === 'ach_pending'
            ? '🏦 Pago bancario iniciado; se confirmará al liquidarse.'
            : '⚠️ No se pudo confirmar el pago.'));
-      if (redirectUrl) setTimeout(function(){ window.location.replace(redirectUrl); }, 1800);
-    }).catch(function(){ state.textContent = '⚠️ Error confirmando el pago.'; });
+      notifyApp(String(res.status || 'failed'));
+      if (redirectUrl && !nativeHost) setTimeout(function(){ window.location.replace(redirectUrl); }, 1800);
+    }).catch(function(){ state.textContent = '⚠️ Error confirmando el pago.'; notifyApp('error'); });
   } else if (ev.data.eventStatus === 'ABORTED') {
     state.textContent = 'Pago cancelado o rechazado. Puedes volver a la app.';
+    notifyApp('aborted');
   }
 });
 appendHelcimPayIframe(checkoutToken, true);

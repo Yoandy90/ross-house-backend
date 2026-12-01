@@ -177,3 +177,16 @@ def test_existing_helcim_customer_is_reused_instead_of_duplicated():
         _Db(), {"_id": "tenant-123", "name": "Tenant"}))
 
     assert context == {"customerCode": "CST1001"}
+
+
+def test_helcim_bridge_reports_to_native_sheet_without_custom_scheme_redirect():
+    page = processors._HELCIM_BRIDGE_TEMPLATE
+    # The app's native sheet gets a postMessage hint for every terminal state...
+    assert "window.ReactNativeWebView.postMessage" in page
+    for status in ("'closed'", "'confirming'", "'aborted'", "'error'"):
+        assert f"notifyApp({status})" in page
+    assert "notifyApp(String(res.status || 'failed'))" in page
+    # ...and never navigates to rossrentals:// inside the embedded browser.
+    assert "if (redirectUrl && !nativeHost)" in page
+    # Card data never goes through the message channel.
+    assert "eventMessage" not in page.split("function notifyApp")[1].split("window.addEventListener")[0]
